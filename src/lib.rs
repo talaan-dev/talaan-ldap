@@ -59,6 +59,7 @@ fn code(e: &DirError) -> LdapResultCode {
         DirError::Unwilling(_) => LdapResultCode::UnwillingToPerform,
         DirError::Throttled { .. } => LdapResultCode::Busy,
         DirError::Referral(_) => LdapResultCode::Referral,
+        DirError::Unavailable(_) => LdapResultCode::Unavailable,
         DirError::Internal(_) => LdapResultCode::Other,
     }
 }
@@ -114,6 +115,36 @@ pub fn to_filter(f: &LdapFilter) -> Filter {
     }
 }
 
+use base64::Engine as _;
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// Certificate attributes are transferred with the `;binary` option (RFC 4523 §2).
+fn wire_name(name: &str) -> String {
+    let base = name.split(';').next().unwrap_or(name);
+    let certs = [
+        "usercertificate",
+        "cacertificate",
+        "certificaterevocationlist",
+        "authorityrevocationlist",
+        "crosscertificatepair",
+    ];
+    if certs.contains(&base.to_ascii_lowercase().as_str()) {
+        format!("{base};binary")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Values as the client sent them: binary attributes are stored base64-encoded.
+fn values_in(attr: &str, vals: Vec<Vec<u8>>) -> Result<(String, Vec<String>), DirError> {
+    let name = attr.split(';').next().unwrap_or(attr).to_string();
+    if talaan_core::domain::entry::is_binary(&name) {
+        Ok((name, vals.into_iter().map(|v| B64.encode(v)).collect()))
+    } else {
+        Ok((name, utf8(vals)?))
+    }
+}
+
 fn to_wire(e: Entry, types_only: bool) -> LdapSearchResultEntry {
     LdapSearchResultEntry {
         dn: e.dn,
@@ -121,9 +152,14 @@ fn to_wire(e: Entry, types_only: bool) -> LdapSearchResultEntry {
             .attrs
             .into_values()
             .map(|a| LdapPartialAttribute {
-                atype: a.name,
+                atype: wire_name(&a.name),
                 vals: if types_only {
                     vec![]
+                } else if talaan_core::domain::entry::is_binary(&a.name) {
+                    a.values
+                        .into_iter()
+                        .map(|v| B64.decode(v.as_bytes()).unwrap_or_default())
+                        .collect()
                 } else {
                     a.values.into_iter().map(String::into_bytes).collect()
                 },
@@ -136,7 +172,7 @@ fn utf8(vals: Vec<Vec<u8>>) -> Result<Vec<String>, DirError> {
     vals.into_iter()
         .map(|v| {
             String::from_utf8(v)
-                .map_err(|_| DirError::Unwilling("binary values are not supported".into()))
+                .map_err(|_| DirError::Unwilling("values must be UTF-8 text (binary is allowed for jpegPhoto, userCertificate, ...)".into()))
         })
         .collect()
 }
@@ -189,6 +225,8 @@ struct SearchControls {
     as_of: Option<AsOf>,
     /// (page size, offset) for RFC 2696 simple paged results.
     paged: Option<(usize, usize)>,
+    /// ManageDsaIT (RFC 3296): treat referral entries as plain entries.
+    manage_dsa_it: bool,
 }
 
 /// Read the controls we implement; refuse other critical ones (RFC 4511 §4.1.11).
@@ -196,9 +234,11 @@ fn search_controls(ctrl: &[LdapControl]) -> Result<SearchControls, LdapResult> {
     let mut c = SearchControls {
         as_of: None,
         paged: None,
+        manage_dsa_it: false,
     };
     for x in ctrl {
         match x {
+            LdapControl::ManageDsaIT { .. } => c.manage_dsa_it = true,
             LdapControl::Unknown { oid, value, .. } if oid == AS_OF_CONTROL_OID => {
                 let v = value
                     .as_deref()
@@ -349,6 +389,7 @@ async fn process(
     who: &mut Principal,
     c: Client,
     opts: &Options,
+    cert: Option<&str>,
     req: LdapMsg,
 ) -> (&'static str, Vec<LdapMsg>, After) {
     let id = req.msgid;
@@ -377,6 +418,36 @@ async fn process(
                         outcome(&r)
                     }
                 }
+                LdapBindCred::SASL(s) if s.mechanism.eq_ignore_ascii_case("EXTERNAL") => match cert
+                {
+                    None => result(
+                        LdapResultCode::InappropriateAuthentication,
+                        "SASL EXTERNAL needs a client certificate (LDAPS or StartTLS, with client_ca configured)",
+                    ),
+                    Some(login) => {
+                        let target = d.login_dn(login);
+                        // An authorization identity, if given, must be the certificate's own.
+                        let authz = String::from_utf8_lossy(&s.credentials).to_string();
+                        let wanted = authz
+                            .strip_prefix("dn:")
+                            .or_else(|| authz.strip_prefix("u:"))
+                            .unwrap_or(&authz)
+                            .to_string();
+                        if !wanted.is_empty()
+                            && talaan_core::domain::dn::normalize(&d.login_dn(&wanted)).ok()
+                                != talaan_core::domain::dn::normalize(&target).ok()
+                        {
+                            result(
+                                LdapResultCode::InvalidCredentials,
+                                "authorization identity does not match the certificate",
+                            )
+                        } else {
+                            let r = blocking(move || d.bind_external(&target)).await;
+                            *who = r.clone().unwrap_or(Principal::Anonymous);
+                            outcome(&r)
+                        }
+                    }
+                },
                 LdapBindCred::SASL(s) if s.mechanism.eq_ignore_ascii_case("PLAIN") => {
                     if !c.tls {
                         result(
@@ -434,12 +505,24 @@ async fn process(
             };
             let filter = to_filter(&s.filter);
             let p = who.clone();
-            let as_of = ctl.as_of;
-            let r = blocking(move || d.search(&p, &s.base, scope, &filter, &s.attrs, as_of)).await;
+            let (as_of, manage) = (ctl.as_of, ctl.manage_dsa_it);
+            let r = blocking(move || {
+                d.search_refs(&p, &s.base, scope, &filter, &s.attrs, as_of, manage)
+            })
+            .await;
             let mut out = Vec::new();
             let mut done_ctrl = vec![];
             let done = match r {
-                Ok(mut entries) => {
+                Ok((mut entries, refs)) => {
+                    // Continuation references for subtrees held by other servers (RFC 3296).
+                    for uri in refs {
+                        out.push(msg(
+                            id,
+                            LdapOp::SearchResultReference(
+                                ldap3_proto::proto::LdapSearchResultReference { uris: vec![uri] },
+                            ),
+                        ));
+                    }
                     let limit = usize::try_from(s.sizelimit).unwrap_or(0);
                     let mut code = LdapResultCode::Success;
                     if let Some((size, offset)) = ctl.paged {
@@ -489,7 +572,8 @@ async fn process(
             let r = blocking(move || {
                 let mut e = Entry::new(a.dn);
                 for at in a.attributes {
-                    e.set(&at.atype, utf8(at.vals)?);
+                    let (name, vals) = values_in(&at.atype, at.vals)?;
+                    e.set(&name, vals);
                 }
                 d.add(&p, e)
             })
@@ -505,7 +589,7 @@ async fn process(
             let r = blocking(move || {
                 let mut mods = Vec::new();
                 for ch in m.changes {
-                    let (name, vals) = (ch.modification.atype, utf8(ch.modification.vals)?);
+                    let (name, vals) = values_in(&ch.modification.atype, ch.modification.vals)?;
                     mods.push(match ch.operation {
                         LdapModifyType::Add => Modification::Add(name, vals),
                         LdapModifyType::Delete => Modification::Delete(name, vals),
@@ -554,9 +638,8 @@ async fn process(
         LdapOp::CompareRequest(cmp) => {
             let p = who.clone();
             let r = blocking(move || {
-                let val = String::from_utf8(cmp.val)
-                    .map_err(|_| DirError::Unwilling("binary values are not supported".into()))?;
-                d.compare(&p, &cmp.dn, &cmp.atype, &val)
+                let (attr, mut vals) = values_in(&cmp.atype, vec![cmp.val])?;
+                d.compare(&p, &cmp.dn, &attr, &vals.remove(0))
             })
             .await;
             let res = match r {
@@ -704,12 +787,13 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     obs: Arc<dyn Observer>,
     c: Client,
     opts: Arc<Options>,
+    cert: Option<String>,
 ) -> End<S> {
     let mut framed = Framed::new(stream, LdapCodec::default());
     let mut who = Principal::Anonymous;
     while let Some(Ok(req)) = framed.next().await {
         let start = Instant::now();
-        let (op, responses, after) = process(&dir, &mut who, c, &opts, req).await;
+        let (op, responses, after) = process(&dir, &mut who, c, &opts, cert.as_deref(), req).await;
         obs.ldap_operation(op, &result_label(&responses), start.elapsed().as_secs_f64());
         for r in responses {
             if framed.feed(r).await.is_err() {
@@ -815,7 +899,7 @@ pub async fn serve(
                 ip: Some(peer.ip()),
                 tls: false,
             };
-            let end = session(sock, dir.clone(), obs.clone(), c, opts.clone()).await;
+            let end = session(sock, dir.clone(), obs.clone(), c, opts.clone(), None).await;
             #[cfg(feature = "tls")]
             if let (End::StartTls(sock), Some(acc)) = (end, opts.starttls.clone()) {
                 match acc.accept(sock).await {
@@ -824,7 +908,8 @@ pub async fn serve(
                             ip: Some(peer.ip()),
                             tls: true,
                         };
-                        let _ = session(s, dir, obs.clone(), c, opts).await;
+                        let cert = cert_login(s.get_ref().1);
+                        let _ = session(s, dir, obs.clone(), c, opts, cert).await;
                     }
                     Err(e) => tracing::debug!(%peer, error = %e, "StartTLS handshake failed"),
                 }
@@ -874,7 +959,8 @@ pub async fn serve_tls(
                         ip: Some(peer.ip()),
                         tls: true,
                     };
-                    let _ = session(s, dir, obs.clone(), c, opts).await;
+                    let cert = cert_login(s.get_ref().1);
+                    let _ = session(s, dir, obs.clone(), c, opts, cert).await;
                 }
                 Err(e) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
             }
@@ -883,21 +969,58 @@ pub async fn serve_tls(
     }
 }
 
+/// The login a client certificate maps to: its subject's `UID`, else its `CN`.
 #[cfg(feature = "tls")]
-pub fn tls_acceptor(cert: &std::path::Path, key: &std::path::Path) -> Result<TlsAcceptor, String> {
+fn cert_login(conn: &tokio_rustls::rustls::ServerConnection) -> Option<String> {
+    let der = conn.peer_certificates()?.first()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    let subject = cert.subject();
+    let uid = x509_parser::oid_registry::Oid::from(&[0, 9, 2342, 19200300, 100, 1, 1]).ok()?;
+    subject
+        .iter_by_oid(&uid)
+        .chain(subject.iter_common_name())
+        .find_map(|a| a.as_str().ok().map(str::to_string))
+}
+
+/// TLS for LDAPS and StartTLS. With `client_ca`, clients may present a certificate signed by
+/// that CA (for SASL EXTERNAL); clients without one can still connect and use passwords.
+#[cfg(feature = "tls")]
+pub fn tls_acceptor(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+    client_ca: Option<&std::path::Path>,
+) -> Result<TlsAcceptor, String> {
     use tokio_rustls::rustls::{
-        ServerConfig,
+        RootCertStore, ServerConfig,
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        server::WebPkiClientVerifier,
     };
-    let certs = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| format!("{}: {e}", cert.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{}: {e}", cert.display()))?;
+    let read = |p: &std::path::Path| -> Result<Vec<CertificateDer<'static>>, String> {
+        CertificateDer::pem_file_iter(p)
+            .map_err(|e| format!("{}: {e}", p.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let certs = read(cert)?;
     let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {e}", key.display()))?;
-    let cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| e.to_string())?;
+    let builder = ServerConfig::builder();
+    let cfg = match client_ca {
+        Some(ca) => {
+            let mut roots = RootCertStore::empty();
+            for c in read(ca)? {
+                roots.add(c).map_err(|e| format!("{}: {e}", ca.display()))?;
+            }
+            let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+                .allow_unauthenticated()
+                .build()
+                .map_err(|e| e.to_string())?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+        }
+        None => builder.with_no_client_auth().with_single_cert(certs, key),
+    }
+    .map_err(|e| e.to_string())?;
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 

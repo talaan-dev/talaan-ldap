@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - unreleased
+
+### Added
+- SASL EXTERNAL: TLS client certificates (`tls_acceptor(cert, key, client_ca)`); the certificate's UID, otherwise its
+  CN, is the login name. Clients without a certificate still connect.
+- Binary attributes: values decoded from and encoded to the wire exactly; certificate attributes are returned as
+  `;binary` (RFC 4522).
+- Referrals (RFC 3296): SearchResultReference for subtrees held elsewhere, and the ManageDsaIT control.
+- `DirError::Unavailable` maps to `unavailable` (52).
+
+### Changed
+- `process` and `session` take the client certificate's login (`cert: Option<&str>`).
+- Follow talaan-core 0.3.0; rust-version 1.90.
+
 ## [0.2.0] - 2026-11-29
 
 ### Changes
