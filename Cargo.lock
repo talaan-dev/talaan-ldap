@@ -640,8 +640,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.1.1"
-source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.1.1#f8c836b9ab2d92edad77eab036f2bab0efc03ad0"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.2.0#751376f9ab56b7206f8e03b39018a499f7069060"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "futures",
  "ldap3_proto",

@@ -1,5 +1,9 @@
-//! LDAPv3 protocol adapter (RFC 4511) over TCP, and over TLS (LDAPS) with the `tls` feature.
+//! LDAPv3 protocol adapter (RFC 4511) over TCP, LDAPS and StartTLS (with the `tls` feature).
 //! It only speaks the wire protocol; every decision is made by `talaan_core::Directory`.
+//!
+//! Supported: bind (simple; SASL PLAIN over TLS), search (with paged results and the as-of
+//! control), compare, add, modify, delete, modify DN, unbind, abandon, and the extended
+//! operations WhoAmI, Password Modify and StartTLS.
 
 use futures::{SinkExt, StreamExt};
 use ldap3_proto::{
@@ -10,19 +14,37 @@ use ldap3_proto::{
         LdapOp, LdapPartialAttribute, LdapResult, LdapResultCode, LdapSearchResultEntry,
         LdapSearchScope,
     },
+    simple::DisconnectionNotice,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use talaan_core::application::directory::WHOAMI_OID;
 use talaan_core::{
-    AS_OF_CONTROL_OID, AsOf, DirError, Directory, Entry, Filter, Modification, Observer, Principal,
-    Scope,
+    AS_OF_CONTROL_OID, AsOf, Client, DirError, Directory, Entry, Filter, Modification, Observer,
+    PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, Scope, WHOAMI_OID,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
+use tokio_util::codec::Framed;
+
 #[cfg(feature = "tls")]
 pub use tokio_rustls::TlsAcceptor;
-use tokio_util::codec::Framed;
+
+/// Listener settings.
+#[derive(Clone, Default)]
+pub struct Options {
+    /// Refuse simple binds with a password on unencrypted connections (confidentialityRequired).
+    pub require_tls_for_bind: bool,
+    /// Open connections allowed in total; 0 = unlimited.
+    pub max_connections: usize,
+    /// Open connections allowed per client IP; 0 = unlimited.
+    pub max_connections_per_ip: usize,
+    /// Offer StartTLS on plain connections with this certificate.
+    #[cfg(feature = "tls")]
+    pub starttls: Option<TlsAcceptor>,
+}
 
 fn code(e: &DirError) -> LdapResultCode {
     match e {
@@ -35,6 +57,8 @@ fn code(e: &DirError) -> LdapResultCode {
         DirError::ObjectClassViolation(_) => LdapResultCode::ObjectClassViolation,
         DirError::AttributeError(_) => LdapResultCode::ConstraintViolation,
         DirError::Unwilling(_) => LdapResultCode::UnwillingToPerform,
+        DirError::Throttled { .. } => LdapResultCode::Busy,
+        DirError::Referral(_) => LdapResultCode::Referral,
         DirError::Internal(_) => LdapResultCode::Other,
     }
 }
@@ -48,14 +72,24 @@ fn result(code: LdapResultCode, message: impl Into<String>) -> LdapResult {
     }
 }
 
-fn outcome<T>(r: &Result<T, DirError>) -> LdapResult {
-    match r {
-        Ok(_) => result(LdapResultCode::Success, ""),
-        Err(DirError::Internal(m)) => {
+fn error_result(e: &DirError) -> LdapResult {
+    match e {
+        DirError::Internal(m) => {
             tracing::error!(error = %m, "internal error");
             result(LdapResultCode::Other, "internal error")
         }
-        Err(e) => result(code(e), e.to_string()),
+        DirError::Referral(url) => LdapResult {
+            referral: vec![url.clone()],
+            ..result(LdapResultCode::Referral, e.to_string())
+        },
+        e => result(code(e), e.to_string()),
+    }
+}
+
+fn outcome<T>(r: &Result<T, DirError>) -> LdapResult {
+    match r {
+        Ok(_) => result(LdapResultCode::Success, ""),
+        Err(e) => error_result(e),
     }
 }
 
@@ -115,7 +149,34 @@ fn msg(msgid: i32, op: LdapOp) -> LdapMsg {
     }
 }
 
-/// Run directory calls off the async threads: Argon2 and redb are CPU / disk bound.
+fn ext(res: LdapResult, value: Option<Vec<u8>>) -> LdapOp {
+    LdapOp::ExtendedResponse(LdapExtendedResponse {
+        res,
+        name: None,
+        value,
+    })
+}
+
+/// The response that answers `op` with `res` (for errors raised before handling it).
+fn error_for(op: &LdapOp, id: i32, res: LdapResult) -> Vec<LdapMsg> {
+    let resp = match op {
+        LdapOp::BindRequest(_) => LdapOp::BindResponse(LdapBindResponse {
+            res,
+            saslcreds: None,
+        }),
+        LdapOp::SearchRequest(_) => LdapOp::SearchResultDone(res),
+        LdapOp::AddRequest(_) => LdapOp::AddResponse(res),
+        LdapOp::ModifyRequest(_) => LdapOp::ModifyResponse(res),
+        LdapOp::DelRequest(_) => LdapOp::DelResponse(res),
+        LdapOp::ModifyDNRequest(_) => LdapOp::ModifyDNResponse(res),
+        LdapOp::CompareRequest(_) => LdapOp::CompareResult(res),
+        LdapOp::UnbindRequest | LdapOp::AbandonRequest(_) => return vec![],
+        _ => ext(res, None),
+    };
+    vec![msg(id, resp)]
+}
+
+/// Run directory calls off the async threads: Argon2 and storage are CPU / disk bound.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, DirError> + Send + 'static,
 ) -> Result<T, DirError> {
@@ -124,59 +185,220 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|e| Err(DirError::Internal(e.to_string())))
 }
 
-/// Find the "as of" control; reject other critical controls we don't implement (RFC 4511 §4.1.11).
-fn controls(ctrl: &[LdapControl]) -> Result<Option<AsOf>, LdapResult> {
-    let mut as_of = None;
-    for c in ctrl {
-        if let LdapControl::Unknown {
-            oid,
-            criticality,
-            value,
-        } = c
-        {
-            if oid == AS_OF_CONTROL_OID {
+struct SearchControls {
+    as_of: Option<AsOf>,
+    /// (page size, offset) for RFC 2696 simple paged results.
+    paged: Option<(usize, usize)>,
+}
+
+/// Read the controls we implement; refuse other critical ones (RFC 4511 §4.1.11).
+fn search_controls(ctrl: &[LdapControl]) -> Result<SearchControls, LdapResult> {
+    let mut c = SearchControls {
+        as_of: None,
+        paged: None,
+    };
+    for x in ctrl {
+        match x {
+            LdapControl::Unknown { oid, value, .. } if oid == AS_OF_CONTROL_OID => {
                 let v = value
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .unwrap_or("");
-                as_of = Some(AsOf::parse(v).ok_or_else(|| {
+                c.as_of = Some(AsOf::parse(v).ok_or_else(|| {
                     result(
                         LdapResultCode::ProtocolError,
                         "as-of control value must be a sequence number or RFC 3339 time",
                     )
                 })?);
-            } else if *criticality {
+            }
+            LdapControl::SimplePagedResults { size, cookie } => {
+                let offset = if cookie.is_empty() {
+                    0
+                } else {
+                    std::str::from_utf8(cookie)
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| {
+                            result(
+                                LdapResultCode::UnwillingToPerform,
+                                "invalid paged results cookie",
+                            )
+                        })?
+                };
+                c.paged = Some((usize::try_from(*size).unwrap_or(0), offset));
+            }
+            LdapControl::Unknown {
+                oid,
+                criticality: true,
+                ..
+            } => {
                 return Err(result(
                     LdapResultCode::UnavailableCriticalExtension,
                     format!("control {oid} not supported"),
                 ));
             }
+            _ => {}
         }
     }
-    Ok(as_of)
+    Ok(c)
 }
 
-/// Handle one request. Returns the responses and whether to close the connection.
+// ---------- tiny BER reader/writer for the Password Modify operation (RFC 3062) ----------
+
+fn ber_len(b: &[u8]) -> Option<(usize, usize)> {
+    let first = *b.first()?;
+    if first < 0x80 {
+        return Some((first as usize, 1));
+    }
+    let n = (first & 0x7f) as usize;
+    if n == 0 || n > 4 || b.len() < 1 + n {
+        return None;
+    }
+    Some((
+        b[1..=n]
+            .iter()
+            .fold(0usize, |acc, x| (acc << 8) | *x as usize),
+        1 + n,
+    ))
+}
+
+fn ber_put_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes: Vec<u8> = len
+            .to_be_bytes()
+            .iter()
+            .copied()
+            .skip_while(|b| *b == 0)
+            .collect();
+        out.push(0x80 | bytes.len() as u8);
+        out.extend(bytes);
+    }
+}
+
+type PasswdModify = (Option<String>, Option<String>, Option<String>);
+
+/// `PasswdModifyRequestValue ::= SEQUENCE { userIdentity [0], oldPasswd [1], newPasswd [2] }`, all optional.
+fn parse_passwd_modify(v: Option<&[u8]>) -> Option<PasswdModify> {
+    let mut out: PasswdModify = (None, None, None);
+    let Some(v) = v else { return Some(out) };
+    if v.first() != Some(&0x30) {
+        return None;
+    }
+    let (len, n) = ber_len(&v[1..])?;
+    let mut rest = v.get(1 + n..1 + n + len)?;
+    while !rest.is_empty() {
+        let tag = rest[0];
+        let (l, m) = ber_len(&rest[1..])?;
+        let val = String::from_utf8(rest.get(1 + m..1 + m + l)?.to_vec()).ok()?;
+        match tag {
+            0x80 => out.0 = Some(val),
+            0x81 => out.1 = Some(val),
+            0x82 => out.2 = Some(val),
+            _ => return None,
+        }
+        rest = &rest[1 + m + l..];
+    }
+    Some(out)
+}
+
+/// `PasswdModifyResponseValue ::= SEQUENCE { genPasswd [0] OCTET STRING OPTIONAL }`
+fn encode_generated(pw: &str) -> Vec<u8> {
+    let mut inner = vec![0x80];
+    ber_put_len(&mut inner, pw.len());
+    inner.extend(pw.as_bytes());
+    let mut out = vec![0x30];
+    ber_put_len(&mut out, inner.len());
+    out.extend(inner);
+    out
+}
+
+/// SASL PLAIN (RFC 4616): `authzid \0 authcid \0 passwd`. The login may be a DN (`dn:...`),
+/// `u:name` or a plain name.
+fn sasl_plain(creds: &[u8]) -> Option<(String, String)> {
+    let s = std::str::from_utf8(creds).ok()?;
+    let mut parts = s.split('\0');
+    let (authz, authc, pw) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || authc.is_empty() {
+        return None;
+    }
+    let login = authc
+        .strip_prefix("dn:")
+        .or_else(|| authc.strip_prefix("u:"))
+        .unwrap_or(authc)
+        .to_string();
+    // Acting as someone else (authzid) is not supported; it must be empty or the same login.
+    if !authz.is_empty() && authz != authc {
+        return None;
+    }
+    Some((login, pw.to_string()))
+}
+
+/// What the session loop should do after a request.
+enum After {
+    Continue,
+    Close,
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
+    StartTls,
+}
+
+/// Handle one request.
 async fn process(
     dir: &Arc<Directory>,
     who: &mut Principal,
+    c: Client,
+    opts: &Options,
     req: LdapMsg,
-) -> (&'static str, Vec<LdapMsg>, bool) {
+) -> (&'static str, Vec<LdapMsg>, After) {
     let id = req.msgid;
+    if !matches!(req.op, LdapOp::UnbindRequest | LdapOp::AbandonRequest(_))
+        && let Err(e) = dir.throttle(&c)
+    {
+        return (
+            "throttled",
+            error_for(&req.op, id, error_result(&e)),
+            After::Continue,
+        );
+    }
     let d = dir.clone();
     match req.op {
         LdapOp::BindRequest(b) => {
             let res = match b.cred {
                 LdapBindCred::Simple(pw) => {
-                    let r = blocking(move || d.bind(&b.dn, &pw)).await;
-                    *who = r.clone().unwrap_or(Principal::Anonymous);
-                    outcome(&r)
+                    if opts.require_tls_for_bind && !c.tls && !pw.is_empty() {
+                        result(
+                            LdapResultCode::ConfidentialityRequired,
+                            "use LDAPS or StartTLS before sending a password",
+                        )
+                    } else {
+                        let r = blocking(move || d.bind(&c, &b.dn, &pw)).await;
+                        *who = r.clone().unwrap_or(Principal::Anonymous);
+                        outcome(&r)
+                    }
+                }
+                LdapBindCred::SASL(s) if s.mechanism.eq_ignore_ascii_case("PLAIN") => {
+                    if !c.tls {
+                        result(
+                            LdapResultCode::ConfidentialityRequired,
+                            "SASL PLAIN needs LDAPS or StartTLS",
+                        )
+                    } else if let Some((login, pw)) = sasl_plain(&s.credentials) {
+                        let r = blocking(move || d.bind(&c, &d.login_dn(&login), &pw)).await;
+                        *who = r.clone().unwrap_or(Principal::Anonymous);
+                        outcome(&r)
+                    } else {
+                        result(
+                            LdapResultCode::InvalidCredentials,
+                            "malformed SASL PLAIN credentials",
+                        )
+                    }
                 }
                 _ => {
                     *who = Principal::Anonymous;
                     result(
                         LdapResultCode::AuthMethodNotSupported,
-                        "only simple bind is supported",
+                        "supported: simple, SASL PLAIN (over TLS)",
                     )
                 }
             };
@@ -189,18 +411,18 @@ async fn process(
                         saslcreds: None,
                     }),
                 )],
-                false,
+                After::Continue,
             )
         }
-        LdapOp::UnbindRequest => ("unbind", vec![], true),
+        LdapOp::UnbindRequest => ("unbind", vec![], After::Close),
         LdapOp::SearchRequest(s) => {
-            let as_of = match controls(&req.ctrl) {
-                Ok(a) => a,
+            let ctl = match search_controls(&req.ctrl) {
+                Ok(x) => x,
                 Err(res) => {
                     return (
                         "search",
                         vec![msg(id, LdapOp::SearchResultDone(res))],
-                        false,
+                        After::Continue,
                     );
                 }
             };
@@ -212,30 +434,55 @@ async fn process(
             };
             let filter = to_filter(&s.filter);
             let p = who.clone();
+            let as_of = ctl.as_of;
             let r = blocking(move || d.search(&p, &s.base, scope, &filter, &s.attrs, as_of)).await;
             let mut out = Vec::new();
+            let mut done_ctrl = vec![];
             let done = match r {
                 Ok(mut entries) => {
                     let limit = usize::try_from(s.sizelimit).unwrap_or(0);
-                    let over = limit > 0 && entries.len() > limit;
-                    if over {
+                    let mut code = LdapResultCode::Success;
+                    if let Some((size, offset)) = ctl.paged {
+                        // Stateless cookie: the offset into the (stably sorted) result list.
+                        let total = entries.len();
+                        let end = if size == 0 {
+                            offset
+                        } else {
+                            (offset + size).min(total)
+                        };
+                        entries = entries
+                            .into_iter()
+                            .skip(offset)
+                            .take(end.saturating_sub(offset))
+                            .collect();
+                        let cookie = if size > 0 && end < total {
+                            end.to_string().into_bytes()
+                        } else {
+                            vec![]
+                        };
+                        done_ctrl.push(LdapControl::SimplePagedResults {
+                            size: total as i64,
+                            cookie,
+                        });
+                    } else if limit > 0 && entries.len() > limit {
                         entries.truncate(limit);
+                        code = LdapResultCode::SizeLimitExceeded;
                     }
                     out.extend(
                         entries
                             .into_iter()
                             .map(|e| msg(id, LdapOp::SearchResultEntry(to_wire(e, s.typesonly)))),
                     );
-                    if over {
-                        result(LdapResultCode::SizeLimitExceeded, "")
-                    } else {
-                        result(LdapResultCode::Success, "")
-                    }
+                    result(code, "")
                 }
-                Err(e) => outcome::<()>(&Err(e)),
+                Err(e) => error_result(&e),
             };
-            out.push(msg(id, LdapOp::SearchResultDone(done)));
-            ("search", out, false)
+            out.push(LdapMsg {
+                msgid: id,
+                op: LdapOp::SearchResultDone(done),
+                ctrl: done_ctrl,
+            });
+            ("search", out, After::Continue)
         }
         LdapOp::AddRequest(a) => {
             let p = who.clone();
@@ -250,16 +497,16 @@ async fn process(
             (
                 "add",
                 vec![msg(id, LdapOp::AddResponse(outcome(&r)))],
-                false,
+                After::Continue,
             )
         }
         LdapOp::ModifyRequest(m) => {
             let p = who.clone();
             let r = blocking(move || {
                 let mut mods = Vec::new();
-                for c in m.changes {
-                    let (name, vals) = (c.modification.atype, utf8(c.modification.vals)?);
-                    mods.push(match c.operation {
+                for ch in m.changes {
+                    let (name, vals) = (ch.modification.atype, utf8(ch.modification.vals)?);
+                    mods.push(match ch.operation {
                         LdapModifyType::Add => Modification::Add(name, vals),
                         LdapModifyType::Delete => Modification::Delete(name, vals),
                         LdapModifyType::Replace => Modification::Replace(name, vals),
@@ -274,7 +521,7 @@ async fn process(
             (
                 "modify",
                 vec![msg(id, LdapOp::ModifyResponse(outcome(&r)))],
-                false,
+                After::Continue,
             )
         }
         LdapOp::DelRequest(target) => {
@@ -283,68 +530,148 @@ async fn process(
             (
                 "delete",
                 vec![msg(id, LdapOp::DelResponse(outcome(&r)))],
-                false,
+                After::Continue,
             )
         }
-        LdapOp::ModifyDNRequest(_) => (
-            "modrdn",
-            vec![msg(
-                id,
-                LdapOp::ModifyDNResponse(result(
-                    LdapResultCode::UnwillingToPerform,
-                    "rename is not supported yet",
-                )),
-            )],
-            false,
-        ),
-        LdapOp::CompareRequest(c) => {
+        LdapOp::ModifyDNRequest(m) => {
             let p = who.clone();
             let r = blocking(move || {
-                let val = String::from_utf8(c.val)
+                d.rename(
+                    &p,
+                    &m.dn,
+                    &m.newrdn,
+                    m.deleteoldrdn,
+                    m.new_superior.as_deref(),
+                )
+            })
+            .await;
+            (
+                "modrdn",
+                vec![msg(id, LdapOp::ModifyDNResponse(outcome(&r)))],
+                After::Continue,
+            )
+        }
+        LdapOp::CompareRequest(cmp) => {
+            let p = who.clone();
+            let r = blocking(move || {
+                let val = String::from_utf8(cmp.val)
                     .map_err(|_| DirError::Unwilling("binary values are not supported".into()))?;
-                d.compare(&p, &c.dn, &c.atype, &val)
+                d.compare(&p, &cmp.dn, &cmp.atype, &val)
             })
             .await;
             let res = match r {
                 Ok(true) => result(LdapResultCode::CompareTrue, ""),
                 Ok(false) => result(LdapResultCode::CompareFalse, ""),
-                Err(e) => outcome::<()>(&Err(e)),
+                Err(e) => error_result(&e),
             };
-            ("compare", vec![msg(id, LdapOp::CompareResult(res))], false)
+            (
+                "compare",
+                vec![msg(id, LdapOp::CompareResult(res))],
+                After::Continue,
+            )
         }
         LdapOp::ExtendedRequest(x) if x.name == WHOAMI_OID => {
             let authz = match who {
                 Principal::Anonymous => String::new(),
                 p => format!("dn:{}", p.dn()),
             };
-            let res = LdapExtendedResponse {
-                res: result(LdapResultCode::Success, ""),
-                name: None,
-                value: Some(authz.into_bytes()),
-            };
             (
                 "whoami",
-                vec![msg(id, LdapOp::ExtendedResponse(res))],
-                false,
+                vec![msg(
+                    id,
+                    ext(
+                        result(LdapResultCode::Success, ""),
+                        Some(authz.into_bytes()),
+                    ),
+                )],
+                After::Continue,
             )
         }
-        LdapOp::ExtendedRequest(x) => {
-            let res = LdapExtendedResponse {
-                res: result(
-                    LdapResultCode::ProtocolError,
-                    format!("extended operation {} not supported", x.name),
-                ),
-                name: None,
-                value: None,
+        LdapOp::ExtendedRequest(x) if x.name == PASSWORD_MODIFY_OID => {
+            let Some((user, old, new)) = parse_passwd_modify(x.value.as_deref()) else {
+                return (
+                    "passwd",
+                    vec![msg(
+                        id,
+                        ext(
+                            result(
+                                LdapResultCode::ProtocolError,
+                                "malformed password modify request",
+                            ),
+                            None,
+                        ),
+                    )],
+                    After::Continue,
+                );
             };
+            let p = who.clone();
+            let r = blocking(move || {
+                d.password_modify(&c, &p, user.as_deref(), old.as_deref(), new.as_deref())
+            })
+            .await;
+            let resp = match r {
+                Ok(Some(generated)) => ext(
+                    result(LdapResultCode::Success, ""),
+                    Some(encode_generated(&generated)),
+                ),
+                Ok(None) => ext(result(LdapResultCode::Success, ""), None),
+                Err(e) => ext(error_result(&e), None),
+            };
+            ("passwd", vec![msg(id, resp)], After::Continue)
+        }
+        LdapOp::ExtendedRequest(x) if x.name == STARTTLS_OID => {
+            #[cfg(feature = "tls")]
+            {
+                if c.tls {
+                    return (
+                        "starttls",
+                        vec![msg(
+                            id,
+                            ext(
+                                result(LdapResultCode::OperationsError, "already using TLS"),
+                                None,
+                            ),
+                        )],
+                        After::Continue,
+                    );
+                }
+                if opts.starttls.is_some() {
+                    return (
+                        "starttls",
+                        vec![msg(id, ext(result(LdapResultCode::Success, ""), None))],
+                        After::StartTls,
+                    );
+                }
+            }
+            let _ = opts;
             (
-                "extended",
-                vec![msg(id, LdapOp::ExtendedResponse(res))],
-                false,
+                "starttls",
+                vec![msg(
+                    id,
+                    ext(
+                        result(LdapResultCode::ProtocolError, "StartTLS is not configured"),
+                        None,
+                    ),
+                )],
+                After::Continue,
             )
         }
-        LdapOp::AbandonRequest(_) => ("abandon", vec![], false),
-        _ => ("invalid", vec![], true),
+        LdapOp::ExtendedRequest(x) => (
+            "extended",
+            vec![msg(
+                id,
+                ext(
+                    result(
+                        LdapResultCode::ProtocolError,
+                        format!("extended operation {} not supported", x.name),
+                    ),
+                    None,
+                ),
+            )],
+            After::Continue,
+        ),
+        LdapOp::AbandonRequest(_) => ("abandon", vec![], After::Continue),
+        _ => ("invalid", vec![], After::Close),
     }
 }
 
@@ -364,42 +691,146 @@ fn result_label(msgs: &[LdapMsg]) -> String {
         .unwrap_or_else(|| "none".into())
 }
 
+/// How a session ended: closed, or the client asked to switch to TLS (StartTLS).
+enum End<S> {
+    Closed,
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
+    StartTls(S),
+}
+
 async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     dir: Arc<Directory>,
     obs: Arc<dyn Observer>,
-) {
+    c: Client,
+    opts: Arc<Options>,
+) -> End<S> {
     let mut framed = Framed::new(stream, LdapCodec::default());
     let mut who = Principal::Anonymous;
     while let Some(Ok(req)) = framed.next().await {
         let start = Instant::now();
-        let (op, responses, close) = process(&dir, &mut who, req).await;
+        let (op, responses, after) = process(&dir, &mut who, c, &opts, req).await;
         obs.ldap_operation(op, &result_label(&responses), start.elapsed().as_secs_f64());
         for r in responses {
             if framed.feed(r).await.is_err() {
-                return;
+                return End::Closed;
             }
         }
-        if framed.flush().await.is_err() || close {
-            return;
+        if framed.flush().await.is_err() {
+            return End::Closed;
+        }
+        match after {
+            After::Continue => {}
+            After::Close => return End::Closed,
+            After::StartTls => {
+                let parts = framed.into_parts();
+                // The client must wait for our answer before starting TLS; buffered bytes
+                // would be a protocol violation (and a plaintext injection risk).
+                if !parts.read_buf.is_empty() {
+                    return End::Closed;
+                }
+                return End::StartTls(parts.io);
+            }
+        }
+    }
+    End::Closed
+}
+
+/// Open connections, in total and per IP.
+#[derive(Default)]
+struct Conns {
+    total: AtomicUsize,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct ConnGuard(Arc<Conns>, IpAddr);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.total.fetch_sub(1, Ordering::SeqCst);
+        let mut m = self.0.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
         }
     }
 }
 
-/// Accept plain LDAP connections forever.
-pub async fn serve(listener: TcpListener, dir: Arc<Directory>, obs: Arc<dyn Observer>) {
+impl Conns {
+    fn acquire(self: &Arc<Self>, ip: IpAddr, opts: &Options) -> Option<ConnGuard> {
+        let mut m = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(ip).or_insert(0);
+        if (opts.max_connections_per_ip > 0 && *n >= opts.max_connections_per_ip)
+            || (opts.max_connections > 0
+                && self.total.load(Ordering::SeqCst) >= opts.max_connections)
+        {
+            if *n == 0 {
+                m.remove(&ip);
+            }
+            return None;
+        }
+        *n += 1;
+        self.total.fetch_add(1, Ordering::SeqCst);
+        Some(ConnGuard(self.clone(), ip))
+    }
+}
+
+async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(stream: S) {
+    let mut framed = Framed::new(stream, LdapCodec::default());
+    let _ = framed
+        .send(DisconnectionNotice::gen_response(
+            LdapResultCode::Busy,
+            "too many connections",
+        ))
+        .await;
+}
+
+/// Accept plain LDAP connections forever. With `opts.starttls` set, clients may upgrade.
+pub async fn serve(
+    listener: TcpListener,
+    dir: Arc<Directory>,
+    obs: Arc<dyn Observer>,
+    opts: Options,
+) {
+    let opts = Arc::new(opts);
+    let conns = Arc::new(Conns::default());
     loop {
-        let Ok((sock, _)) = listener
+        let Ok((sock, peer)) = listener
             .accept()
             .await
             .inspect_err(|e| tracing::warn!(error = %e, "accept failed"))
         else {
             continue;
         };
-        let (dir, obs) = (dir.clone(), obs.clone());
+        let (dir, obs, opts, conns) = (dir.clone(), obs.clone(), opts.clone(), conns.clone());
         tokio::spawn(async move {
+            let Some(_guard) = conns.acquire(peer.ip(), &opts) else {
+                obs.throttled("ldap", "connections");
+                return refuse(sock).await;
+            };
             obs.ldap_connection(1);
-            session(sock, dir, obs.clone()).await;
+            let c = Client {
+                ip: Some(peer.ip()),
+                tls: false,
+            };
+            let end = session(sock, dir.clone(), obs.clone(), c, opts.clone()).await;
+            #[cfg(feature = "tls")]
+            if let (End::StartTls(sock), Some(acc)) = (end, opts.starttls.clone()) {
+                match acc.accept(sock).await {
+                    Ok(s) => {
+                        let c = Client {
+                            ip: Some(peer.ip()),
+                            tls: true,
+                        };
+                        let _ = session(s, dir, obs.clone(), c, opts).await;
+                    }
+                    Err(e) => tracing::debug!(%peer, error = %e, "StartTLS handshake failed"),
+                }
+            }
+            #[cfg(not(feature = "tls"))]
+            let _ = end;
             obs.ldap_connection(-1);
         });
     }
@@ -412,7 +843,10 @@ pub async fn serve_tls(
     tls: TlsAcceptor,
     dir: Arc<Directory>,
     obs: Arc<dyn Observer>,
+    opts: Options,
 ) {
+    let opts = Arc::new(opts);
+    let conns = Arc::new(Conns::default());
     loop {
         let Ok((sock, peer)) = listener
             .accept()
@@ -421,11 +855,27 @@ pub async fn serve_tls(
         else {
             continue;
         };
-        let (dir, obs, tls) = (dir.clone(), obs.clone(), tls.clone());
+        let (dir, obs, tls, opts, conns) = (
+            dir.clone(),
+            obs.clone(),
+            tls.clone(),
+            opts.clone(),
+            conns.clone(),
+        );
         tokio::spawn(async move {
+            let Some(_guard) = conns.acquire(peer.ip(), &opts) else {
+                obs.throttled("ldap", "connections");
+                return;
+            };
             obs.ldap_connection(1);
             match tls.accept(sock).await {
-                Ok(s) => session(s, dir, obs.clone()).await,
+                Ok(s) => {
+                    let c = Client {
+                        ip: Some(peer.ip()),
+                        tls: true,
+                    };
+                    let _ = session(s, dir, obs.clone(), c, opts).await;
+                }
                 Err(e) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
             }
             obs.ldap_connection(-1);
@@ -449,4 +899,50 @@ pub fn tls_acceptor(cert: &std::path::Path, key: &std::path::Path) -> Result<Tls
         .with_single_cert(certs, key)
         .map_err(|e| e.to_string())?;
     Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_modify_ber() {
+        // SEQUENCE { [0] "uid=a" [2] "new" }
+        let req = [
+            0x30, 0x0c, 0x80, 0x05, b'u', b'i', b'd', b'=', b'a', 0x82, 0x03, b'n', b'e', b'w',
+        ];
+        assert_eq!(
+            parse_passwd_modify(Some(&req)).unwrap(),
+            (Some("uid=a".into()), None, Some("new".into()))
+        );
+        assert_eq!(parse_passwd_modify(None).unwrap(), (None, None, None));
+        assert!(parse_passwd_modify(Some(&[0x04, 0x00])).is_none());
+        assert!(
+            parse_passwd_modify(Some(&[0x30, 0x05, 0x80, 0x09, b'x'])).is_none(),
+            "length past the end"
+        );
+        assert_eq!(
+            encode_generated("pw"),
+            vec![0x30, 0x04, 0x80, 0x02, b'p', b'w']
+        );
+        let long = "x".repeat(200);
+        let enc = encode_generated(&long);
+        assert_eq!(&enc[..3], &[0x30, 0x81, 0xcb]);
+        assert_eq!(ber_len(&enc[1..]).unwrap(), (203, 2));
+    }
+
+    #[test]
+    fn sasl_plain_parsing() {
+        assert_eq!(
+            sasl_plain(b"\0juan\0pw").unwrap(),
+            ("juan".into(), "pw".into())
+        );
+        assert_eq!(sasl_plain(b"\0dn:uid=a,dc=x\0pw").unwrap().0, "uid=a,dc=x");
+        assert_eq!(sasl_plain(b"u:juan\0u:juan\0pw").unwrap().0, "juan");
+        assert!(
+            sasl_plain(b"admin\0juan\0pw").is_none(),
+            "acting as someone else is refused"
+        );
+        assert!(sasl_plain(b"juan\0pw").is_none());
+    }
 }
