@@ -797,8 +797,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.3.0#60301e20cdf2bd27fb188c36607aa42be747b3f1"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.4.0#de9fa2609e04533f474c9c063a55f445860eac97"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -810,17 +810,27 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
  "ldap3_proto",
  "talaan-core",
+ "talaan-proxy",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
  "x509-parser",
+]
+
+[[package]]
+name = "talaan-proxy"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-proxy?tag=v0.4.0#ae7b5103b07144f65184ed03b37eeda568a3528b"
+dependencies = [
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

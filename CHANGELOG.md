@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.4.0] - unreleased
+## [0.4.0] - 2026-11-30
 
 ### Added
 - `Options.proxy` (talaan-proxy `Trust`): behind a TCP load balancer, read the PROXY protocol v1/v2 header
