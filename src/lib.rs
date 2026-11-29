@@ -44,6 +44,9 @@ pub struct Options {
     /// Offer StartTLS on plain connections with this certificate.
     #[cfg(feature = "tls")]
     pub starttls: Option<TlsAcceptor>,
+    /// Load balancers whose PROXY protocol header names the real client (default: none, so
+    /// nothing is read and every peer is the client).
+    pub proxy: talaan_proxy::Trust,
 }
 
 fn code(e: &DirError) -> LdapResultCode {
@@ -890,6 +893,15 @@ pub async fn serve(
         };
         let (dir, obs, opts, conns) = (dir.clone(), obs.clone(), opts.clone(), conns.clone());
         tokio::spawn(async move {
+            // The client behind a trusted balancer, before the connection counts or any TLS byte.
+            let mut sock = sock;
+            let peer = match talaan_proxy::client_addr(&mut sock, peer, &opts.proxy).await {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::debug!(%peer, error = %e, "PROXY header refused");
+                    return;
+                }
+            };
             let Some(_guard) = conns.acquire(peer.ip(), &opts) else {
                 obs.throttled("ldap", "connections");
                 return refuse(sock).await;
@@ -948,6 +960,15 @@ pub async fn serve_tls(
             conns.clone(),
         );
         tokio::spawn(async move {
+            // The client behind a trusted balancer, before the connection counts or any TLS byte.
+            let mut sock = sock;
+            let peer = match talaan_proxy::client_addr(&mut sock, peer, &opts.proxy).await {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::debug!(%peer, error = %e, "PROXY header refused");
+                    return;
+                }
+            };
             let Some(_guard) = conns.acquire(peer.ip(), &opts) else {
                 obs.throttled("ldap", "connections");
                 return;
