@@ -1,0 +1,23 @@
+[package]
+name = "talaan-ldap"
+description = "LDAPv3 protocol adapter for Talaan"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/talaan-dev/talaan-ldap"
+readme = "README.md"
+keywords = ["ldap", "directory", "talaan"]
+
+[features]
+default = ["tls"]
+tls = ["dep:tokio-rustls"]
+
+[dependencies]
+talaan-core = { git = "https://github.com/talaan-dev/talaan-core", tag = "v0.1.0" }
+futures = "0.3.34"
+ldap3_proto = "0.9.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+tokio-rustls = { version = "0.26.6", optional = true }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+tracing = "0.1.44"
