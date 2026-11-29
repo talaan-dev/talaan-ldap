@@ -7,7 +7,7 @@ change history. The LDAPv3 wire adapter (RFC 4511): bind, search, add, modify, d
 
 ```toml
 [dependencies]
-talaan-ldap = { git = "https://github.com/talaan-dev/talaan-ldap", tag = "v0.2.0" }
+talaan-ldap = "0.3.0"
 ```
 
 License: Apache-2.0
