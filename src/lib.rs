@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use talaan_core::{
     AS_OF_CONTROL_OID, AsOf, Client, DirError, Directory, Entry, Filter, Modification, Observer,
-    PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, Scope, WHOAMI_OID,
+    PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, Scope, SearchEnd, WHOAMI_OID,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -386,6 +386,58 @@ enum After {
     StartTls,
 }
 
+/// The entries one search answer carries, its result code, and the paged-results control:
+/// a page of the result when the client pages (RFC 2696; the cookie is the offset into the
+/// stably sorted list), else at most the client's `sizelimit`. A cut by the server's limits
+/// (`ended`) is sizeLimitExceeded or timeLimitExceeded (RFC 4511 §4.5.1); when paging, a size
+/// cut is reported once, on the last page.
+fn shape_results(
+    mut entries: Vec<Entry>,
+    ended: SearchEnd,
+    paged: Option<(usize, usize)>,
+    sizelimit: usize,
+) -> (Vec<Entry>, LdapResultCode, Option<LdapControl>) {
+    let mut code = match ended {
+        SearchEnd::Complete => LdapResultCode::Success,
+        SearchEnd::SizeLimit => LdapResultCode::SizeLimitExceeded,
+        SearchEnd::TimeLimit => LdapResultCode::TimeLimitExceeded,
+    };
+    let Some((size, offset)) = paged else {
+        if sizelimit > 0 && entries.len() > sizelimit {
+            entries.truncate(sizelimit);
+            if code == LdapResultCode::Success {
+                code = LdapResultCode::SizeLimitExceeded;
+            }
+        }
+        return (entries, code, None);
+    };
+    let total = entries.len();
+    let end = if size == 0 {
+        offset
+    } else {
+        (offset + size).min(total)
+    };
+    let page = entries
+        .into_iter()
+        .skip(offset)
+        .take(end.saturating_sub(offset))
+        .collect();
+    // A time cut ends a paged search: the next page would re-run it and might be cut elsewhere.
+    let cookie = if size > 0 && end < total && ended != SearchEnd::TimeLimit {
+        end.to_string().into_bytes()
+    } else {
+        vec![]
+    };
+    if !cookie.is_empty() && code == LdapResultCode::SizeLimitExceeded {
+        code = LdapResultCode::Success;
+    }
+    let ctl = LdapControl::SimplePagedResults {
+        size: total as i64,
+        cookie,
+    };
+    (page, code, Some(ctl))
+}
+
 /// Handle one request.
 async fn process(
     dir: &Arc<Directory>,
@@ -509,14 +561,15 @@ async fn process(
             let filter = to_filter(&s.filter);
             let p = who.clone();
             let (as_of, manage) = (ctl.as_of, ctl.manage_dsa_it);
+            let paged = ctl.paged.is_some();
             let r = blocking(move || {
-                d.search_refs(&p, &s.base, scope, &filter, &s.attrs, as_of, manage)
+                d.search_bounded(&p, &s.base, scope, &filter, &s.attrs, as_of, manage, paged)
             })
             .await;
             let mut out = Vec::new();
             let mut done_ctrl = vec![];
             let done = match r {
-                Ok((mut entries, refs)) => {
+                Ok((mut entries, refs, ended)) => {
                     // Continuation references for subtrees held by other servers (RFC 3296).
                     for uri in refs {
                         out.push(msg(
@@ -526,34 +579,14 @@ async fn process(
                             ),
                         ));
                     }
-                    let limit = usize::try_from(s.sizelimit).unwrap_or(0);
-                    let mut code = LdapResultCode::Success;
-                    if let Some((size, offset)) = ctl.paged {
-                        // Stateless cookie: the offset into the (stably sorted) result list.
-                        let total = entries.len();
-                        let end = if size == 0 {
-                            offset
-                        } else {
-                            (offset + size).min(total)
-                        };
-                        entries = entries
-                            .into_iter()
-                            .skip(offset)
-                            .take(end.saturating_sub(offset))
-                            .collect();
-                        let cookie = if size > 0 && end < total {
-                            end.to_string().into_bytes()
-                        } else {
-                            vec![]
-                        };
-                        done_ctrl.push(LdapControl::SimplePagedResults {
-                            size: total as i64,
-                            cookie,
-                        });
-                    } else if limit > 0 && entries.len() > limit {
-                        entries.truncate(limit);
-                        code = LdapResultCode::SizeLimitExceeded;
-                    }
+                    let (page, code, paged) = shape_results(
+                        entries,
+                        ended,
+                        ctl.paged,
+                        usize::try_from(s.sizelimit).unwrap_or(0),
+                    );
+                    entries = page;
+                    done_ctrl.extend(paged);
                     out.extend(
                         entries
                             .into_iter()
@@ -1073,6 +1106,41 @@ mod tests {
         let enc = encode_generated(&long);
         assert_eq!(&enc[..3], &[0x30, 0x81, 0xcb]);
         assert_eq!(ber_len(&enc[1..]).unwrap(), (203, 2));
+    }
+
+    #[test]
+    fn server_limits_become_result_codes() {
+        use LdapResultCode::{SizeLimitExceeded, Success, TimeLimitExceeded};
+        let es = |n: usize| -> Vec<Entry> {
+            (0..n).map(|i| Entry::new(format!("cn={i},dc=x"))).collect()
+        };
+        let cookie = |c: &Option<LdapControl>| match c {
+            Some(LdapControl::SimplePagedResults { cookie, .. }) => cookie.clone(),
+            _ => panic!("no paged control"),
+        };
+        // Not paged: the server's cut, or the client's sizelimit, is sizeLimitExceeded.
+        let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, None, 0);
+        assert_eq!((e.len(), c, p.is_none()), (5, SizeLimitExceeded, true));
+        let (e, c, _) = shape_results(es(5), SearchEnd::Complete, None, 2);
+        assert_eq!((e.len(), c), (2, SizeLimitExceeded));
+        let (e, c, _) = shape_results(es(5), SearchEnd::Complete, None, 0);
+        assert_eq!((e.len(), c), (5, Success));
+        // A time cut keeps its own code, with what was found.
+        let (e, c, _) = shape_results(es(3), SearchEnd::TimeLimit, None, 2);
+        assert_eq!((e.len(), c), (2, TimeLimitExceeded));
+        // Paged and cut by size: Success on every page but the last.
+        let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, Some((2, 0)), 0);
+        assert_eq!((e.len(), c, cookie(&p)), (2, Success, b"2".to_vec()));
+        let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, Some((2, 2)), 0);
+        assert_eq!((e.len(), c, cookie(&p)), (2, Success, b"4".to_vec()));
+        let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, Some((2, 4)), 0);
+        assert_eq!((e.len(), c, cookie(&p)), (1, SizeLimitExceeded, vec![]));
+        // Paged and cut by time: the error, and no cookie (the paged search ends here).
+        let (_, c, p) = shape_results(es(5), SearchEnd::TimeLimit, Some((2, 0)), 0);
+        assert_eq!((c, cookie(&p)), (TimeLimitExceeded, vec![]));
+        // Paged and complete: Success throughout.
+        let (_, c, p) = shape_results(es(3), SearchEnd::Complete, Some((5, 0)), 0);
+        assert_eq!((c, cookie(&p)), (Success, vec![]));
     }
 
     #[test]
