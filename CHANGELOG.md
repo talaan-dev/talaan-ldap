@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased] (0.4.1)
 
 ### Changed
+- talaan-core 0.4.4 from crates.io (was a git tag), like the server.
 - Searches follow the server's limits when they are on (talaan-core 0.4.4 `SearchLimits`; off by default in Talaan
   0.5.x; not for the admin or exempt accounts): the entries up to the limit, then `sizeLimitExceeded` (4) or
   `timeLimitExceeded` (3), as RFC 4511 §4.5.1 says. A paged search may hold up to `max_paged_entries` in all; a size
