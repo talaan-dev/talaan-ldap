@@ -11,7 +11,7 @@ Docs: https://talaan-dev.github.io/docs/
 
 ```toml
 [dependencies]
-talaan-ldap = "0.4"
+talaan-ldap = "0.4.1"
 ```
 
 License: Apache-2.0
