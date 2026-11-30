@@ -386,7 +386,6 @@ enum After {
     StartTls,
 }
 
-/// Handle one request.
 /// The entries one search answer carries, its result code, and the paged-results control:
 /// a page of the result when the client pages (RFC 2696; the cookie is the offset into the
 /// stably sorted list), else at most the client's `sizelimit`. A cut by the server's limits
@@ -423,7 +422,8 @@ fn shape_results(
         .skip(offset)
         .take(end.saturating_sub(offset))
         .collect();
-    let cookie = if size > 0 && end < total {
+    // A time cut ends a paged search: the next page would re-run it and might be cut elsewhere.
+    let cookie = if size > 0 && end < total && ended != SearchEnd::TimeLimit {
         end.to_string().into_bytes()
     } else {
         vec![]
@@ -438,6 +438,7 @@ fn shape_results(
     (page, code, Some(ctl))
 }
 
+/// Handle one request.
 async fn process(
     dir: &Arc<Directory>,
     who: &mut Principal,
@@ -1134,6 +1135,9 @@ mod tests {
         assert_eq!((e.len(), c, cookie(&p)), (2, Success, b"4".to_vec()));
         let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, Some((2, 4)), 0);
         assert_eq!((e.len(), c, cookie(&p)), (1, SizeLimitExceeded, vec![]));
+        // Paged and cut by time: the error, and no cookie (the paged search ends here).
+        let (_, c, p) = shape_results(es(5), SearchEnd::TimeLimit, Some((2, 0)), 0);
+        assert_eq!((c, cookie(&p)), (TimeLimitExceeded, vec![]));
         // Paged and complete: Success throughout.
         let (_, c, p) = shape_results(es(3), SearchEnd::Complete, Some((5, 0)), 0);
         assert_eq!((c, cookie(&p)), (Success, vec![]));
