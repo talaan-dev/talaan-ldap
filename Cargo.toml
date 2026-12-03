@@ -8,6 +8,8 @@ license = "Apache-2.0"
 repository = "https://github.com/talaan-dev/talaan-ldap"
 readme = "README.md"
 keywords = ["ldap", "directory", "talaan"]
+homepage = "https://talaan-dev.github.io/"
+categories = ["network-programming", "authentication"]
 
 [features]
 default = ["tls"]
