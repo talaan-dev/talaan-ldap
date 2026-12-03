@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Binds are counted with how they arrived (talaan-core 0.4.12 `bind_via_transport`): `plain`, `starttls` or `ldaps`,
+  so `talaan_logins_total` can show the binds still sent in clear text before you set `require_tls_for_bind`. Behind
+  a balancer that terminates TLS, binds count as `plain`: that's what Talaan sees.
+
+### Changed
+- talaan-core 0.4.12.
+
 ## [0.4.1] - 2026-12-01
 
 ### Changed

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use talaan_core::{
     AS_OF_CONTROL_OID, AsOf, Client, DirError, Directory, Entry, Filter, Modification, Observer,
-    PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, Scope, SearchEnd, WHOAMI_OID,
+    PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, Scope, SearchEnd, Transport, WHOAMI_OID,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -443,6 +443,7 @@ async fn process(
     dir: &Arc<Directory>,
     who: &mut Principal,
     c: Client,
+    t: Transport,
     opts: &Options,
     cert: Option<&str>,
     req: LdapMsg,
@@ -468,7 +469,8 @@ async fn process(
                             "use LDAPS or StartTLS before sending a password",
                         )
                     } else {
-                        let r = blocking(move || d.bind(&c, &b.dn, &pw)).await;
+                        let r =
+                            blocking(move || d.bind_via_transport(&c, "ldap", t, &b.dn, &pw)).await;
                         *who = r.clone().unwrap_or(Principal::Anonymous);
                         outcome(&r)
                     }
@@ -510,7 +512,10 @@ async fn process(
                             "SASL PLAIN needs LDAPS or StartTLS",
                         )
                     } else if let Some((login, pw)) = sasl_plain(&s.credentials) {
-                        let r = blocking(move || d.bind(&c, &d.login_dn(&login), &pw)).await;
+                        let r = blocking(move || {
+                            d.bind_via_transport(&c, "ldap", t, &d.login_dn(&login), &pw)
+                        })
+                        .await;
                         *who = r.clone().unwrap_or(Principal::Anonymous);
                         outcome(&r)
                     } else {
@@ -822,6 +827,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     dir: Arc<Directory>,
     obs: Arc<dyn Observer>,
     c: Client,
+    t: Transport,
     opts: Arc<Options>,
     cert: Option<String>,
 ) -> End<S> {
@@ -829,7 +835,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     let mut who = Principal::Anonymous;
     while let Some(Ok(req)) = framed.next().await {
         let start = Instant::now();
-        let (op, responses, after) = process(&dir, &mut who, c, &opts, cert.as_deref(), req).await;
+        let (op, responses, after) =
+            process(&dir, &mut who, c, t, &opts, cert.as_deref(), req).await;
         obs.ldap_operation(op, &result_label(&responses), start.elapsed().as_secs_f64());
         for r in responses {
             if framed.feed(r).await.is_err() {
@@ -944,7 +951,16 @@ pub async fn serve(
                 ip: Some(peer.ip()),
                 tls: false,
             };
-            let end = session(sock, dir.clone(), obs.clone(), c, opts.clone(), None).await;
+            let end = session(
+                sock,
+                dir.clone(),
+                obs.clone(),
+                c,
+                Transport::Plain,
+                opts.clone(),
+                None,
+            )
+            .await;
             #[cfg(feature = "tls")]
             if let (End::StartTls(sock), Some(acc)) = (end, opts.starttls.clone()) {
                 match acc.accept(sock).await {
@@ -954,7 +970,8 @@ pub async fn serve(
                             tls: true,
                         };
                         let cert = cert_login(s.get_ref().1);
-                        let _ = session(s, dir, obs.clone(), c, opts, cert).await;
+                        let t = Transport::StartTls;
+                        let _ = session(s, dir, obs.clone(), c, t, opts, cert).await;
                     }
                     Err(e) => tracing::debug!(%peer, error = %e, "StartTLS handshake failed"),
                 }
@@ -1014,7 +1031,8 @@ pub async fn serve_tls(
                         tls: true,
                     };
                     let cert = cert_login(s.get_ref().1);
-                    let _ = session(s, dir, obs.clone(), c, opts, cert).await;
+                    let t = Transport::Ldaps;
+                    let _ = session(s, dir, obs.clone(), c, t, opts, cert).await;
                 }
                 Err(e) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
             }
