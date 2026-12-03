@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-04
+
 ### Added
 - Binds are counted with how they arrived (talaan-core 0.4.12 `bind_via_transport`): `plain`, `starttls` or `ldaps`,
   so `talaan_logins_total` can show the binds still sent in clear text before you set `require_tls_for_bind`. Behind
