@@ -8,7 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - Binds are counted with how they arrived (talaan-core 0.4.12 `bind_via_transport`): `plain`, `starttls` or `ldaps`,
-  so `talaan_logins_total` can show the binds still sent in clear text before you set `require_tls_for_bind`.
+  so `talaan_logins_total` can show the binds still sent in clear text before you set `require_tls_for_bind`. Behind
+  a balancer that terminates TLS, binds count as `plain`: that's what Talaan sees.
 
 ### Changed
 - talaan-core 0.4.12.
