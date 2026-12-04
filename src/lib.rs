@@ -363,8 +363,8 @@ const PPOLICY_OID: &str = "1.3.6.1.4.1.42.2.27.8.5.1";
 
 /// The response control: `PasswordPolicyResponseValue`, with `error` = changeAfterReset(2) when
 /// the password must be changed, else an empty sequence. The draft's ASN.1 has no tagging line,
-/// so `error` is written with implicit tags (`[1]` primitive, `81 01 02`). Not yet checked
-/// against OpenLDAP or SSSD.
+/// so `error` is written with implicit tags (`[1]` primitive, `81 01 02`), which is what
+/// OpenLDAP's libldap and SSSD read (talaan-e2e).
 fn ppolicy_control(must_change: bool) -> LdapControl {
     let mut inner = vec![];
     if must_change {
@@ -1226,7 +1226,7 @@ mod tests {
 mod ppolicy_tests {
     use super::*;
     use bytes::BytesMut;
-    use ldap3_proto::proto::LdapBindRequest;
+    use ldap3_proto::proto::{LdapBindRequest, SaslCredentials};
     use talaan_core::domain::event::replay;
     use talaan_core::{DirectoryEvent, EntryStore, PendingEvent, StoreError};
     use tokio_util::codec::Encoder;
@@ -1370,6 +1370,19 @@ mod ppolicy_tests {
     }
 
     async fn bind(d: &Arc<Directory>, dn: &str, pw: &str, ppolicy: bool) -> LdapMsg {
+        bind_with(d, dn, LdapBindCred::Simple(pw.into()), false, None, ppolicy).await
+    }
+
+    /// A bind with any credential; `tls` marks the connection encrypted, `cert` is the login a
+    /// client certificate maps to (for SASL EXTERNAL).
+    async fn bind_with(
+        d: &Arc<Directory>,
+        dn: &str,
+        cred: LdapBindCred,
+        tls: bool,
+        cert: Option<&str>,
+        ppolicy: bool,
+    ) -> LdapMsg {
         let ctrl = if ppolicy {
             vec![LdapControl::PasswordPolicyRequest { criticality: false }]
         } else {
@@ -1380,18 +1393,22 @@ mod ppolicy_tests {
             op: LdapOp::BindRequest(LdapBindRequest {
                 version: 3,
                 dn: dn.into(),
-                cred: LdapBindCred::Simple(pw.into()),
+                cred,
             }),
             ctrl,
         };
         let mut who = Principal::Anonymous;
+        let c = Client {
+            tls,
+            ..Client::default()
+        };
         let (_, mut out, _) = process(
             d,
             &mut who,
-            Client::default(),
+            c,
             Transport::Plain,
             &Options::default(),
-            None,
+            cert,
             req,
         )
         .await;
@@ -1495,10 +1512,53 @@ mod ppolicy_tests {
         // Bob (must change) and Ann (normal) fail the same way: 49, and no control either way.
         let bob = bind(&d, BOB, "not-the-password", true).await;
         let ann = bind(&d, ANN, "not-the-password", true).await;
+        let nobody = bind(&d, "uid=nobody,ou=people,dc=x", "not-the-password", true).await;
         assert_eq!(bind_result(&bob), LdapResultCode::InvalidCredentials);
         assert_eq!(bind_result(&ann), LdapResultCode::InvalidCredentials);
+        assert_eq!(bind_result(&nobody), LdapResultCode::InvalidCredentials);
         assert_eq!(ppolicy_value(&bob), None);
         assert_eq!(ppolicy_value(&ann), None);
-        assert_eq!(wire(bob), wire(ann));
+        assert_eq!(ppolicy_value(&nobody), None);
+        let bob = wire(bob);
+        assert_eq!(bob, wire(ann));
+        assert_eq!(bob, wire(nobody));
+    }
+
+    fn plain(login: &str, pw: &str) -> LdapBindCred {
+        LdapBindCred::SASL(SaslCredentials {
+            mechanism: "PLAIN".into(),
+            credentials: format!("\0{login}\0{pw}").into_bytes(),
+        })
+    }
+
+    #[tokio::test]
+    async fn sasl_binds_get_the_control_too() {
+        let d = directory();
+        // PLAIN (over TLS): Bob is told to change, a wrong password gets no control.
+        let ok = bind_with(&d, "", plain("bob", "bob-reset-pass-1"), true, None, true).await;
+        assert_eq!(bind_result(&ok), LdapResultCode::Success);
+        assert_eq!(
+            ppolicy_value(&ok),
+            Some(Some(vec![0x30, 0x03, 0x81, 0x01, 0x02]))
+        );
+        let bad = bind_with(&d, "", plain("bob", "not-the-password"), true, None, true).await;
+        assert_eq!(bind_result(&bad), LdapResultCode::InvalidCredentials);
+        assert_eq!(ppolicy_value(&bad), None);
+        // EXTERNAL: a certificate for Bob gets the same answer; for Ann, the empty value.
+        let ext = || {
+            LdapBindCred::SASL(SaslCredentials {
+                mechanism: "EXTERNAL".into(),
+                credentials: vec![],
+            })
+        };
+        let bob = bind_with(&d, "", ext(), true, Some("bob"), true).await;
+        assert_eq!(bind_result(&bob), LdapResultCode::Success);
+        assert_eq!(
+            ppolicy_value(&bob),
+            Some(Some(vec![0x30, 0x03, 0x81, 0x01, 0x02]))
+        );
+        let ann = bind_with(&d, "", ext(), true, Some("ann"), true).await;
+        assert_eq!(bind_result(&ann), LdapResultCode::Success);
+        assert_eq!(ppolicy_value(&ann), Some(Some(vec![0x30, 0x00])));
     }
 }
