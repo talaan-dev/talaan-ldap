@@ -18,7 +18,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - Needs talaan-core 0.4.21 (`Directory::try_must_change_password`).
 - The README's install line says `0.5`.
-- crates.io metadata: homepage and categories; the README's install line says `0.4`, so it can't go stale.
+- crates.io metadata: homepage and categories.
 
 ## [0.4.2] - 2026-12-04
 
