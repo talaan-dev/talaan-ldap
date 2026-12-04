@@ -566,14 +566,14 @@ async fn process(
                 let must = match &*who {
                     Principal::User(dn) => {
                         let (d, dn) = (dir.clone(), dn.clone());
-                        // A hint only: core still refuses every other operation while it's set.
-                        blocking(move || Ok(d.must_change_password(&dn)))
-                            .await
-                            .unwrap_or(false)
+                        // A failed lookup sends no control rather than a wrong "all fine"; core
+                        // refuses the user's other operations with the same error. Not unit-tested:
+                        // a read that keeps failing makes the bind itself fail first.
+                        blocking(move || d.try_must_change_password(&dn)).await.ok()
                     }
-                    _ => false,
+                    _ => Some(false),
                 };
-                vec![ppolicy_control(must)]
+                must.map(ppolicy_control).into_iter().collect()
             } else {
                 vec![]
             };
