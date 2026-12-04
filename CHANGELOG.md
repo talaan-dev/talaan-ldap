@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Password Policy bind control (draft-behera-ldap-password-policy-10 §6, OID 1.3.6.1.4.1.42.2.27.8.5.1). A bind
+  that carries the request control gets the response control when it succeeds: `error` = changeAfterReset (2) for a
+  user with `pwdReset: TRUE` (must change at next login), for clients that read the draft control; an empty value
+  otherwise. A wrong password gets no control, whatever the account's state, and neither does a bind whose
+  must-change lookup fails. Other warnings and errors (expiry, lockout, quality) are not sent yet.
+
+### Changed
+- Needs talaan-core 0.4.21 (`Directory::try_must_change_password`).
+
 ### Changed
 - crates.io metadata: homepage and categories; the README's install line says `0.4`, so it can't go stale.
 

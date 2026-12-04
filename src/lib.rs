@@ -1,8 +1,8 @@
 //! LDAPv3 protocol adapter (RFC 4511) over TCP, LDAPS and StartTLS (with the `tls` feature).
 //! It only speaks the wire protocol; every decision is made by `talaan_core::Directory`.
 //!
-//! Supported: bind (simple; SASL PLAIN over TLS), search (with paged results and the as-of
-//! control), compare, add, modify, delete, modify DN, unbind, abandon, and the extended
+//! Supported: bind (simple; SASL PLAIN over TLS; the Password Policy control), search (with
+//! paged results and the as-of control), compare, add, modify, delete, modify DN, unbind, abandon, and the extended
 //! operations WhoAmI, Password Modify and StartTLS.
 
 use futures::{SinkExt, StreamExt};
@@ -357,6 +357,29 @@ fn encode_generated(pw: &str) -> Vec<u8> {
     out
 }
 
+/// Password Policy control (draft-behera-ldap-password-policy-10 §6), as ldap3_proto's
+/// `PasswordPolicyRequest` on the request side.
+const PPOLICY_OID: &str = "1.3.6.1.4.1.42.2.27.8.5.1";
+
+/// The response control: `PasswordPolicyResponseValue`, with `error` = changeAfterReset(2) when
+/// the password must be changed, else an empty sequence. The draft's ASN.1 has no tagging line,
+/// so `error` is written with implicit tags (`[1]` primitive, `81 01 02`), which is what
+/// OpenLDAP's libldap and SSSD read (talaan-e2e).
+fn ppolicy_control(must_change: bool) -> LdapControl {
+    let mut inner = vec![];
+    if must_change {
+        inner.extend([0x81, 0x01, 0x02]);
+    }
+    let mut value = vec![0x30];
+    ber_put_len(&mut value, inner.len());
+    value.extend(inner);
+    LdapControl::Unknown {
+        oid: PPOLICY_OID.into(),
+        criticality: false,
+        value: Some(value),
+    }
+}
+
 /// SASL PLAIN (RFC 4616): `authzid \0 authcid \0 passwd`. The login may be a DN (`dn:...`),
 /// `u:name` or a plain name.
 fn sasl_plain(creds: &[u8]) -> Option<(String, String)> {
@@ -461,6 +484,10 @@ async fn process(
     let d = dir.clone();
     match req.op {
         LdapOp::BindRequest(b) => {
+            let ppolicy = req
+                .ctrl
+                .iter()
+                .any(|c| matches!(c, LdapControl::PasswordPolicyRequest { .. }));
             let res = match b.cred {
                 LdapBindCred::Simple(pw) => {
                     if opts.require_tls_for_bind && !c.tls && !pw.is_empty() {
@@ -533,15 +560,33 @@ async fn process(
                     )
                 }
             };
+            // Only for a bind that succeeded: a wrong password gets the same reply whatever the
+            // account's state. Every credential arm has set `who`, so one check covers them all.
+            let ctrl = if ppolicy && res.code == LdapResultCode::Success {
+                let must = match &*who {
+                    Principal::User(dn) => {
+                        let (d, dn) = (dir.clone(), dn.clone());
+                        // A failed lookup sends no control rather than a wrong "all fine"; core
+                        // refuses the user's other operations with the same error. Not unit-tested:
+                        // a read that keeps failing makes the bind itself fail first.
+                        blocking(move || d.try_must_change_password(&dn)).await.ok()
+                    }
+                    _ => Some(false),
+                };
+                must.map(ppolicy_control).into_iter().collect()
+            } else {
+                vec![]
+            };
             (
                 "bind",
-                vec![msg(
-                    id,
-                    LdapOp::BindResponse(LdapBindResponse {
+                vec![LdapMsg {
+                    msgid: id,
+                    op: LdapOp::BindResponse(LdapBindResponse {
                         res,
                         saslcreds: None,
                     }),
-                )],
+                    ctrl,
+                }],
                 After::Continue,
             )
         }
@@ -1174,5 +1219,346 @@ mod tests {
             "acting as someone else is refused"
         );
         assert!(sasl_plain(b"juan\0pw").is_none());
+    }
+}
+
+#[cfg(test)]
+mod ppolicy_tests {
+    use super::*;
+    use bytes::BytesMut;
+    use ldap3_proto::proto::{LdapBindRequest, SaslCredentials};
+    use talaan_core::domain::event::replay;
+    use talaan_core::{DirectoryEvent, EntryStore, PendingEvent, StoreError};
+    use tokio_util::codec::Encoder;
+
+    /// The simplest correct store: the log, with the projection rebuilt on every read.
+    #[derive(Default)]
+    struct MemStore {
+        log: Mutex<Vec<DirectoryEvent>>,
+    }
+
+    impl MemStore {
+        fn state(&self) -> std::collections::BTreeMap<String, Entry> {
+            replay(self.log.lock().unwrap().iter())
+        }
+    }
+
+    impl EntryStore for MemStore {
+        fn get(&self, dn: &str) -> Result<Option<Entry>, StoreError> {
+            Ok(self.state().get(dn).cloned())
+        }
+        fn all(&self) -> Result<Vec<Entry>, StoreError> {
+            Ok(self.state().into_values().collect())
+        }
+        fn has_children(&self, dn: &str) -> Result<bool, StoreError> {
+            Ok(self
+                .state()
+                .keys()
+                .any(|k| talaan_core::domain::dn::parent(k) == Some(dn)))
+        }
+        fn commit_batch(&self, evs: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, StoreError> {
+            let mut log = self.log.lock().unwrap();
+            let mut out = vec![];
+            for p in evs {
+                let ev = DirectoryEvent {
+                    seq: log.len() as u64 + 1,
+                    at_ms: p.at_ms,
+                    actor: p.actor,
+                    dn: p.dn,
+                    kind: p.kind,
+                    entry: p.entry,
+                    from: p.from,
+                };
+                log.push(ev.clone());
+                out.push(ev);
+            }
+            Ok(out)
+        }
+        fn import(&self, ev: &DirectoryEvent) -> Result<(), StoreError> {
+            let mut log = self.log.lock().unwrap();
+            if ev.seq != log.len() as u64 + 1 {
+                return Err(StoreError("gap".into()));
+            }
+            log.push(ev.clone());
+            Ok(())
+        }
+        fn head(&self) -> Result<u64, StoreError> {
+            Ok(self.log.lock().unwrap().len() as u64)
+        }
+        fn events_after(
+            &self,
+            after: u64,
+            limit: usize,
+        ) -> Result<Vec<DirectoryEvent>, StoreError> {
+            Ok(self
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.seq > after)
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+        fn seq_at_time(&self, at_ms: u64) -> Result<u64, StoreError> {
+            Ok(self
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.at_ms <= at_ms)
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(0))
+        }
+        fn entries_at(&self, seq: u64) -> Result<Vec<Entry>, StoreError> {
+            Ok(
+                replay(self.log.lock().unwrap().iter().filter(|e| e.seq <= seq))
+                    .into_values()
+                    .collect(),
+            )
+        }
+        fn history(&self, dn: &str) -> Result<Vec<DirectoryEvent>, StoreError> {
+            Ok(self
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.dn == dn || e.from.as_deref() == Some(dn))
+                .cloned()
+                .collect())
+        }
+        fn count(&self) -> Result<u64, StoreError> {
+            Ok(self.state().len() as u64)
+        }
+    }
+
+    const SUFFIX: &str = "dc=x";
+    const ADMIN: &str = "cn=admin,dc=x";
+    const ADMIN_PW: &str = "admin-password-long";
+    const BOB: &str = "uid=bob,ou=people,dc=x";
+    const ANN: &str = "uid=ann,ou=people,dc=x";
+
+    fn person(uid: &str) -> Entry {
+        Entry::new(format!("uid={uid},ou=people,dc=x"))
+            .with("objectClass", &["inetOrgPerson"])
+            .with("cn", &[uid])
+            .with("sn", &[uid])
+            .with("userPassword", &[&format!("{uid}-password")])
+    }
+
+    /// Bob was reset by the admin with must-change on; Ann is an ordinary user.
+    fn directory() -> Arc<Directory> {
+        let d = Directory::new(
+            Arc::new(MemStore::default()),
+            vec![],
+            SUFFIX,
+            ADMIN,
+            ADMIN_PW,
+        )
+        .unwrap()
+        .with_enforce_must_change(true);
+        d.bootstrap(&[SUFFIX.into()]).unwrap();
+        let a = Principal::Admin(ADMIN.into());
+        d.add(&a, person("bob")).unwrap();
+        d.add(&a, person("ann")).unwrap();
+        d.reset_password(&a, BOB, Some("bob-reset-pass-1"), true)
+            .unwrap();
+        assert!(d.must_change_password(BOB));
+        assert!(!d.must_change_password(ANN));
+        Arc::new(d)
+    }
+
+    async fn bind(d: &Arc<Directory>, dn: &str, pw: &str, ppolicy: bool) -> LdapMsg {
+        bind_with(d, dn, LdapBindCred::Simple(pw.into()), false, None, ppolicy).await
+    }
+
+    /// A bind with any credential; `tls` marks the connection encrypted, `cert` is the login a
+    /// client certificate maps to (for SASL EXTERNAL).
+    async fn bind_with(
+        d: &Arc<Directory>,
+        dn: &str,
+        cred: LdapBindCred,
+        tls: bool,
+        cert: Option<&str>,
+        ppolicy: bool,
+    ) -> LdapMsg {
+        let ctrl = if ppolicy {
+            vec![LdapControl::PasswordPolicyRequest { criticality: false }]
+        } else {
+            vec![]
+        };
+        let req = LdapMsg {
+            msgid: 7,
+            op: LdapOp::BindRequest(LdapBindRequest {
+                version: 3,
+                dn: dn.into(),
+                cred,
+            }),
+            ctrl,
+        };
+        let mut who = Principal::Anonymous;
+        let c = Client {
+            tls,
+            ..Client::default()
+        };
+        let (_, mut out, _) = process(
+            d,
+            &mut who,
+            c,
+            Transport::Plain,
+            &Options::default(),
+            cert,
+            req,
+        )
+        .await;
+        out.remove(0)
+    }
+
+    fn bind_result(m: &LdapMsg) -> LdapResultCode {
+        match &m.op {
+            LdapOp::BindResponse(r) => r.res.code.clone(),
+            other => panic!("not a bind response: {other:?}"),
+        }
+    }
+
+    /// The control's value, when the response carries the Password Policy control.
+    fn ppolicy_value(m: &LdapMsg) -> Option<Option<Vec<u8>>> {
+        m.ctrl.iter().find_map(|c| match c {
+            LdapControl::Unknown { oid, value, .. } if oid == PPOLICY_OID => Some(value.clone()),
+            _ => None,
+        })
+    }
+
+    fn wire(m: LdapMsg) -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        LdapCodec::default().encode(m, &mut buf).unwrap();
+        buf.to_vec()
+    }
+
+    #[test]
+    fn response_control_bytes() {
+        // Message 1, BindResponse success with empty strings, then the control. The OID is the
+        // ASCII "1.3.6.1.4.1.42.2.27.8.5.1" (25 bytes):
+        //   controlValue, changeAfterReset: 30 03 81 01 02 (SEQUENCE, error [1] = 2)
+        //   control: 30 22 | 04 19 <oid> | 04 05 <value>  (criticality omitted: DEFAULT FALSE)
+        //   controls: a0 24 <control>
+        //   message: 30 32 | 02 01 01 | 61 07 0a 01 00 04 00 04 00 | <controls>
+        let oid = b"1.3.6.1.4.1.42.2.27.8.5.1";
+        let mut want = vec![0x30, 0x32, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x00];
+        want.extend([0x04, 0x00, 0x04, 0x00, 0xa0, 0x24, 0x30, 0x22, 0x04, 0x19]);
+        want.extend(oid);
+        want.extend([0x04, 0x05, 0x30, 0x03, 0x81, 0x01, 0x02]);
+        let msg = |ctrl| LdapMsg {
+            msgid: 1,
+            op: LdapOp::BindResponse(LdapBindResponse {
+                res: result(LdapResultCode::Success, ""),
+                saslcreds: None,
+            }),
+            ctrl: vec![ctrl],
+        };
+        assert_eq!(wire(msg(ppolicy_control(true))), want);
+
+        // Normal user: an empty SEQUENCE, so the control is 30 1f | 04 19 <oid> | 04 02 30 00.
+        let mut normal = vec![0x30, 0x2f, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x00];
+        normal.extend([0x04, 0x00, 0x04, 0x00, 0xa0, 0x21, 0x30, 0x1f, 0x04, 0x19]);
+        normal.extend(oid);
+        normal.extend([0x04, 0x02, 0x30, 0x00]);
+        assert_eq!(wire(msg(ppolicy_control(false))), normal);
+
+        // No control at all: the response is unchanged from before this feature.
+        let bare = LdapMsg {
+            ctrl: vec![],
+            ..msg(ppolicy_control(false))
+        };
+        assert_eq!(
+            wire(bare),
+            vec![
+                0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pwdreset_user_with_control_is_told_to_change() {
+        let d = directory();
+        let m = bind(&d, BOB, "bob-reset-pass-1", true).await;
+        assert_eq!(bind_result(&m), LdapResultCode::Success);
+        assert_eq!(
+            ppolicy_value(&m),
+            Some(Some(vec![0x30, 0x03, 0x81, 0x01, 0x02]))
+        );
+    }
+
+    #[tokio::test]
+    async fn pwdreset_user_without_control_gets_no_control() {
+        let d = directory();
+        let m = bind(&d, BOB, "bob-reset-pass-1", false).await;
+        assert_eq!(bind_result(&m), LdapResultCode::Success);
+        assert_eq!(ppolicy_value(&m), None);
+    }
+
+    #[tokio::test]
+    async fn normal_user_with_control_gets_empty_value() {
+        let d = directory();
+        let m = bind(&d, ANN, "ann-password", true).await;
+        assert_eq!(bind_result(&m), LdapResultCode::Success);
+        assert_eq!(ppolicy_value(&m), Some(Some(vec![0x30, 0x00])));
+    }
+
+    #[tokio::test]
+    async fn wrong_password_reveals_nothing_about_must_change() {
+        let d = directory();
+        // Bob (must change) and Ann (normal) fail the same way: 49, and no control either way.
+        let bob = bind(&d, BOB, "not-the-password", true).await;
+        let ann = bind(&d, ANN, "not-the-password", true).await;
+        let nobody = bind(&d, "uid=nobody,ou=people,dc=x", "not-the-password", true).await;
+        assert_eq!(bind_result(&bob), LdapResultCode::InvalidCredentials);
+        assert_eq!(bind_result(&ann), LdapResultCode::InvalidCredentials);
+        assert_eq!(bind_result(&nobody), LdapResultCode::InvalidCredentials);
+        assert_eq!(ppolicy_value(&bob), None);
+        assert_eq!(ppolicy_value(&ann), None);
+        assert_eq!(ppolicy_value(&nobody), None);
+        let bob = wire(bob);
+        assert_eq!(bob, wire(ann));
+        assert_eq!(bob, wire(nobody));
+    }
+
+    fn plain(login: &str, pw: &str) -> LdapBindCred {
+        LdapBindCred::SASL(SaslCredentials {
+            mechanism: "PLAIN".into(),
+            credentials: format!("\0{login}\0{pw}").into_bytes(),
+        })
+    }
+
+    #[tokio::test]
+    async fn sasl_binds_get_the_control_too() {
+        let d = directory();
+        // PLAIN (over TLS): Bob is told to change, a wrong password gets no control.
+        let ok = bind_with(&d, "", plain("bob", "bob-reset-pass-1"), true, None, true).await;
+        assert_eq!(bind_result(&ok), LdapResultCode::Success);
+        assert_eq!(
+            ppolicy_value(&ok),
+            Some(Some(vec![0x30, 0x03, 0x81, 0x01, 0x02]))
+        );
+        let bad = bind_with(&d, "", plain("bob", "not-the-password"), true, None, true).await;
+        assert_eq!(bind_result(&bad), LdapResultCode::InvalidCredentials);
+        assert_eq!(ppolicy_value(&bad), None);
+        // EXTERNAL: a certificate for Bob gets the same answer; for Ann, the empty value.
+        let ext = || {
+            LdapBindCred::SASL(SaslCredentials {
+                mechanism: "EXTERNAL".into(),
+                credentials: vec![],
+            })
+        };
+        let bob = bind_with(&d, "", ext(), true, Some("bob"), true).await;
+        assert_eq!(bind_result(&bob), LdapResultCode::Success);
+        assert_eq!(
+            ppolicy_value(&bob),
+            Some(Some(vec![0x30, 0x03, 0x81, 0x01, 0x02]))
+        );
+        let ann = bind_with(&d, "", ext(), true, Some("ann"), true).await;
+        assert_eq!(bind_result(&ann), LdapResultCode::Success);
+        assert_eq!(ppolicy_value(&ann), Some(Some(vec![0x30, 0x00])));
     }
 }
