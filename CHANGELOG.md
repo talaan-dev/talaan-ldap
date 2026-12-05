@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
 - A page size above 500 is served as 500. A page size of 0 abandons the paged result without running the search.
 - A paged search honours the client's sizelimit, as an unpaged one does. Its sizeLimitExceeded is reported on the last page.
 - A page that needs a snapshot this server has not applied yet waits up to 2 s for it, then returns busy (51). At most 64 pages wait at once; one background poller reads the applied seq while any page waits.
+- A paged search reads the live index on its first page when no as-of control is sent, and on later pages while nothing has been written since the first page. Only a page after a write reads the pinned snapshot.
+- A store error reading the directory head fails the search with an error, rather than returning an empty page.
+- History that `talaan compact` removes during a paged walk makes the next page unwillingToPerform (53), with a message to start the search again.
 - The cookie key comes from `Options::paging`. Pass a key with `Paging::with_key` (the talaan server reads it from `ldap.paging_key_file`). Without one, the key is random for the process and cookies end at restart. The key is never derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would let them guess it offline.
 
 ## [0.5.0] - 2026-12-05

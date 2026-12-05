@@ -519,12 +519,12 @@ async fn paged_reply(
         // Store reads run on a blocking thread, never on the async workers.
         let (d, asof) = (dir.clone(), ctl.as_of);
         let seq = blocking(move || match asof {
-            None => Ok(d.store().head().unwrap_or(0)),
-            Some(AsOf::Seq(n)) => Ok(n.min(d.store().head().unwrap_or(0))),
+            None => d.store().head().map_err(DirError::from),
+            Some(AsOf::Seq(n)) => Ok(n.min(d.store().head().map_err(DirError::from)?)),
             Some(AsOf::TimeMs(t)) => d.store().seq_at_time(t).map_err(DirError::from),
         })
         .await
-        .map_err(|e| error_result(&e))?;
+        .map_err(|e| paged_error(&e))?;
         paging::Pin {
             seq,
             issued: unix_now(),
@@ -572,7 +572,17 @@ async fn paged_reply(
     let (d, p, base, attrs) = (dir.clone(), who.clone(), s.base.clone(), s.attrs.clone());
     let (filter, seq, manage) = (filter.clone(), pin.seq, ctl.manage_dsa_it);
     let first_page = pin.after.is_empty();
+    let live_allowed = ctl.as_of.is_none();
     let (entries, refs, ended) = blocking(move || {
+        // Without an as-of control, a page whose snapshot is still the current head reads the live
+        // state, which is the same data and uses the indexes. The head is checked again after the
+        // read; if it moved, the page is read from the snapshot instead.
+        if live_allowed && d.store().head().map_err(DirError::from)? == seq {
+            let live = d.search_bounded(&p, &base, scope, &filter, &attrs, None, manage, true)?;
+            if d.store().head().map_err(DirError::from)? == seq {
+                return Ok(live);
+            }
+        }
         d.search_bounded(
             &p,
             &base,
@@ -585,7 +595,7 @@ async fn paged_reply(
         )
     })
     .await
-    .map_err(|e| error_result(&e))?;
+    .map_err(|e| paged_error(&e))?;
     // Continuation references are read from current state (core has no as-of for them), so they
     // are returned on the first page only and not repeated on every page.
     let refs = if first_page { refs } else { vec![] };
@@ -609,6 +619,18 @@ async fn paged_reply(
         cookie,
     };
     Ok((page, refs, code, ctrl))
+}
+
+/// An error from a paged search's reads. History that `talaan compact` removed while a walk was
+/// running means the walk has to start again, so it gets unwillingToPerform with that instruction.
+fn paged_error(e: &DirError) -> LdapResult {
+    match e {
+        DirError::Unwilling(m) if m.contains("talaan compact") => result(
+            LdapResultCode::UnwillingToPerform,
+            "paged search: history it needs was compacted; start the search again",
+        ),
+        e => error_result(e),
+    }
 }
 
 /// Handle one request.
@@ -1655,6 +1677,100 @@ mod ppolicy_tests {
         }
     }
 
+    /// A MemStore that counts the reads a paged search makes: `as_of_reads` against a snapshot
+    /// (replayed when the filter has no index), `live_reads` against the current state. It can
+    /// also fail `head` or answer snapshot reads as compacted.
+    #[derive(Default)]
+    struct Probe {
+        inner: MemStore,
+        as_of_reads: std::sync::atomic::AtomicUsize,
+        live_reads: std::sync::atomic::AtomicUsize,
+        fail_head: std::sync::atomic::AtomicBool,
+        compacted: std::sync::atomic::AtomicBool,
+    }
+
+    impl Probe {
+        fn count(c: &std::sync::atomic::AtomicUsize) -> usize {
+            c.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn bump(c: &std::sync::atomic::AtomicUsize) {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn compacted_error() -> StoreError {
+            StoreError("compacted: history before seq 1 was removed by `talaan compact`".into())
+        }
+    }
+
+    impl EntryStore for Probe {
+        fn get(&self, dn: &str) -> Result<Option<Entry>, StoreError> {
+            self.inner.get(dn)
+        }
+        fn all(&self) -> Result<Vec<Entry>, StoreError> {
+            Self::bump(&self.live_reads);
+            self.inner.all()
+        }
+        fn candidates(
+            &self,
+            base: &str,
+            scope: Scope,
+            filter: &Filter,
+        ) -> Result<Vec<Entry>, StoreError> {
+            Self::bump(&self.live_reads);
+            self.inner.candidates(base, scope, filter)
+        }
+        fn has_children(&self, dn: &str) -> Result<bool, StoreError> {
+            self.inner.has_children(dn)
+        }
+        fn commit_batch(&self, evs: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, StoreError> {
+            self.inner.commit_batch(evs)
+        }
+        fn import(&self, ev: &DirectoryEvent) -> Result<(), StoreError> {
+            self.inner.import(ev)
+        }
+        fn head(&self) -> Result<u64, StoreError> {
+            if self.fail_head.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError("head unavailable".into()));
+            }
+            self.inner.head()
+        }
+        fn events_after(
+            &self,
+            after: u64,
+            limit: usize,
+        ) -> Result<Vec<DirectoryEvent>, StoreError> {
+            self.inner.events_after(after, limit)
+        }
+        fn seq_at_time(&self, at_ms: u64) -> Result<u64, StoreError> {
+            self.inner.seq_at_time(at_ms)
+        }
+        fn candidates_at(
+            &self,
+            seq: u64,
+            base: &str,
+            scope: Scope,
+            filter: &Filter,
+        ) -> Result<Vec<Entry>, StoreError> {
+            Self::bump(&self.as_of_reads);
+            if self.compacted.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Self::compacted_error());
+            }
+            self.inner.candidates_at(seq, base, scope, filter)
+        }
+        fn entries_at(&self, seq: u64) -> Result<Vec<Entry>, StoreError> {
+            Self::bump(&self.as_of_reads);
+            if self.compacted.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Self::compacted_error());
+            }
+            self.inner.entries_at(seq)
+        }
+        fn history(&self, dn: &str) -> Result<Vec<DirectoryEvent>, StoreError> {
+            self.inner.history(dn)
+        }
+        fn count(&self) -> Result<u64, StoreError> {
+            self.inner.count()
+        }
+    }
+
     const SUFFIX: &str = "dc=x";
     const ADMIN: &str = "cn=admin,dc=x";
     const ADMIN_PW: &str = "admin-password-long";
@@ -1671,15 +1787,13 @@ mod ppolicy_tests {
 
     /// Bob was reset by the admin with must-change on; Ann is an ordinary user.
     fn directory() -> Arc<Directory> {
-        let d = Directory::new(
-            Arc::new(MemStore::default()),
-            vec![],
-            SUFFIX,
-            ADMIN,
-            ADMIN_PW,
-        )
-        .unwrap()
-        .with_enforce_must_change(true);
+        directory_over(Arc::new(MemStore::default()))
+    }
+
+    fn directory_over(store: Arc<dyn EntryStore>) -> Arc<Directory> {
+        let d = Directory::new(store, vec![], SUFFIX, ADMIN, ADMIN_PW)
+            .unwrap()
+            .with_enforce_must_change(true);
         d.bootstrap(&[SUFFIX.into()]).unwrap();
         let a = Principal::Admin(ADMIN.into());
         d.add(&a, person("bob")).unwrap();
@@ -1814,6 +1928,167 @@ mod ppolicy_tests {
             "zed was added after page 1"
         );
         assert_eq!(seen.len(), before.len());
+    }
+
+    /// Walk `s` to the end, `size` entries a page; `between` runs before each page after the first.
+    async fn walk_all(
+        d: &Arc<Directory>,
+        who: &Principal,
+        s: &LdapSearchRequest,
+        size: i64,
+        opts: &Options,
+        mut between: impl FnMut(&Arc<Directory>),
+    ) -> (Vec<String>, usize) {
+        let mut seen = vec![];
+        let mut cookie = vec![];
+        let mut pages = 0;
+        loop {
+            if pages > 0 {
+                between(d);
+            }
+            let (dns, next, _) = page(d, who, s, size, cookie, opts).await.unwrap();
+            pages += 1;
+            seen.extend(dns);
+            cookie = next;
+            if cookie.is_empty() {
+                return (seen, pages);
+            }
+        }
+    }
+
+    /// A 10,000-event history: one add per entry, written straight into the log.
+    fn long_history() -> Arc<Probe> {
+        let probe = Arc::new(Probe::default());
+        {
+            let mut log = probe.inner.log.lock().unwrap();
+            for i in 0..10_000u32 {
+                let seq = log.len() as u64 + 1;
+                let dn = format!("uid=h{i:05},ou=people,dc=x");
+                let entry = Entry::new(dn.clone())
+                    .with("objectClass", &["inetOrgPerson"])
+                    .with("cn", &["h"])
+                    .with("sn", &["h"]);
+                log.push(DirectoryEvent {
+                    seq,
+                    at_ms: 0,
+                    actor: ADMIN.into(),
+                    dn,
+                    kind: talaan_core::domain::event::EventKind::Added,
+                    entry: Some(entry),
+                    from: None,
+                });
+            }
+        }
+        probe
+    }
+
+    /// Unindexed filter (objectClass=*) over 10k events: reads against the snapshot, with and
+    /// without writes between pages. The counts are printed (run with --nocapture).
+    #[tokio::test]
+    async fn paged_walk_over_a_10k_event_history_reads() {
+        let probe = long_history();
+        let d = directory_over(probe.clone());
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        let total = d
+            .search_bounded(
+                &a,
+                SUFFIX,
+                Scope::Sub,
+                &to_filter(&s.filter),
+                &[],
+                None,
+                false,
+                false,
+            )
+            .unwrap()
+            .0
+            .len();
+
+        let (as_of0, live0) = (
+            Probe::count(&probe.as_of_reads),
+            Probe::count(&probe.live_reads),
+        );
+        let (seen, pages) = walk_all(&d, &a, &s, 500, &opts, |_| {}).await;
+        let (as_of1, live1) = (
+            Probe::count(&probe.as_of_reads),
+            Probe::count(&probe.live_reads),
+        );
+        eprintln!(
+            "no writes:   pages={pages} snapshot_reads={} live_reads={}",
+            as_of1 - as_of0,
+            live1 - live0
+        );
+        assert_eq!(seen.len(), total);
+        // Nothing was written during the walk, so every page reads the live index: no replay.
+        assert_eq!(as_of1 - as_of0, 0);
+
+        let mut n = 0;
+        let (seen, pages) = walk_all(&d, &a, &s, 500, &opts, |d| {
+            n += 1;
+            d.add(
+                &a,
+                Entry::new(format!("uid=w{n:03},ou=people,dc=x"))
+                    .with("objectClass", &["inetOrgPerson"])
+                    .with("cn", &["w"])
+                    .with("sn", &["w"]),
+            )
+            .unwrap();
+        })
+        .await;
+        let (as_of2, live2) = (
+            Probe::count(&probe.as_of_reads),
+            Probe::count(&probe.live_reads),
+        );
+        eprintln!(
+            "with writes: pages={pages} snapshot_reads={} live_reads={}",
+            as_of2 - as_of1,
+            live2 - live1
+        );
+        assert_eq!(seen.len(), total, "the walk sees its snapshot only");
+    }
+
+    /// A failing head read is an error on page 1, not an empty successful page.
+    #[tokio::test]
+    async fn a_failing_head_read_is_an_error_not_an_empty_page() {
+        let probe = Arc::new(Probe::default());
+        let d = directory_over(probe.clone());
+        let a = Principal::Admin(ADMIN.into());
+        probe
+            .fail_head
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let Err(err) = page(&d, &a, &all_people_search(), 2, vec![], &Options::default()).await
+        else {
+            panic!("the head read failed, so the page must be an error");
+        };
+        assert_eq!(err.code, LdapResultCode::Other);
+    }
+
+    /// Compaction removes history a walk still needs: the next page says to start again.
+    #[tokio::test]
+    async fn a_walk_that_spans_a_compaction_is_told_to_start_again() {
+        let probe = Arc::new(Probe::default());
+        let d = directory_over(probe.clone());
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        for uid in ["c1", "c2", "c3"] {
+            d.add(&a, person(uid)).unwrap();
+        }
+        let (_, cookie, _) = page(&d, &a, &s, 2, vec![], &opts).await.unwrap();
+        // A write after page 1 means page 2 reads the snapshot, which compaction has removed.
+        d.add(&a, person("zed")).unwrap();
+        probe
+            .compacted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = page(&d, &a, &s, 2, cookie, &opts).await.err().unwrap();
+        assert_eq!(err.code, LdapResultCode::UnwillingToPerform);
+        assert!(
+            err.message.contains("start the search again"),
+            "{}",
+            err.message
+        );
     }
 
     #[tokio::test]
