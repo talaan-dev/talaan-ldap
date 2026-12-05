@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-05
+
+### Added
+- Search filters may use the Active Directory bitwise matching rules 1.2.840.113556.1.4.803 (all bits set) and 1.2.840.113556.1.4.804 (any bit set) on 32-bit flag-word attributes (-2 and 4294967294 are the same bits, as AD stores them). For example, `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` selects enabled accounts. An extensible match with no rule, such as `(cn:=x)`, is an equality match. Other extensible matches stay Undefined. Needs talaan-core 0.4.22, which also makes a NOT over an Undefined filter match nothing (RFC 4511).
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
