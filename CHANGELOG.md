@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Paged results (RFC 2696) read one snapshot for the whole search. Page 1 pins the directory position into the cookie, and later pages read that position, so writes made between pages no longer cause skipped or repeated entries.
+- Paged-results cookies are authenticated (HMAC-SHA256) and bound to the request and the bound principal. A cookie from an older version (the decimal offset) is refused with unwillingToPerform (53): the client must start the search again. A rolling upgrade across cluster members restarts any paged search that spans old and new members.
+- Cookies expire 15 minutes after page 1 (unwillingToPerform, 53).
+- A page size above 500 is served as 500. A page size of 0 abandons the paged result without running the search.
+- A paged search honours the client's sizelimit, as an unpaged one does. Its sizeLimitExceeded is reported on the last page.
+- A page that needs a snapshot this server has not applied yet waits up to 2 s for it, then returns busy (51). At most 64 pages wait at once.
+- The cookie key comes from `Options::paging`: a cluster derives it from its shared secret (`Paging::from_secret`), so a cookie works on every member. Without it, the key is random for the process and cookies end at restart.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
