@@ -11,8 +11,8 @@ use ldap3_proto::{
     control::LdapControl,
     proto::{
         LdapBindCred, LdapBindResponse, LdapExtendedResponse, LdapFilter, LdapModifyType, LdapMsg,
-        LdapOp, LdapPartialAttribute, LdapResult, LdapResultCode, LdapSearchResultEntry,
-        LdapSearchScope,
+        LdapOp, LdapPartialAttribute, LdapResult, LdapResultCode, LdapSearchRequest,
+        LdapSearchResultEntry, LdapSearchScope,
     },
     simple::DisconnectionNotice,
 };
@@ -20,7 +20,9 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+mod paging;
+pub use paging::Paging;
 use talaan_core::{
     AS_OF_CONTROL_OID, AsOf, Client, DirError, Directory, Entry, Filter, Modification, Observer,
     PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, Scope, SearchEnd, Transport, WHOAMI_OID,
@@ -47,6 +49,9 @@ pub struct Options {
     /// Load balancers whose PROXY protocol header names the real client (default: none, so
     /// nothing is read and every peer is the client).
     pub proxy: talaan_proxy::Trust,
+    /// Keys the paged-results cookies. Default: a random key for this process. A cluster passes
+    /// one derived from its shared secret, so a cookie works on every member.
+    pub paging: Arc<Paging>,
 }
 
 fn code(e: &DirError) -> LdapResultCode {
@@ -226,8 +231,10 @@ async fn blocking<T: Send + 'static>(
 
 struct SearchControls {
     as_of: Option<AsOf>,
-    /// (page size, offset) for RFC 2696 simple paged results.
-    paged: Option<(usize, usize)>,
+    /// The as-of control's text, as sent (its digest goes into the paged cookie).
+    as_of_raw: Option<Vec<u8>>,
+    /// (page size, cookie) for RFC 2696 simple paged results.
+    paged: Option<(usize, Vec<u8>)>,
     /// ManageDsaIT (RFC 3296): treat referral entries as plain entries.
     manage_dsa_it: bool,
 }
@@ -236,6 +243,7 @@ struct SearchControls {
 fn search_controls(ctrl: &[LdapControl]) -> Result<SearchControls, LdapResult> {
     let mut c = SearchControls {
         as_of: None,
+        as_of_raw: None,
         paged: None,
         manage_dsa_it: false,
     };
@@ -253,22 +261,10 @@ fn search_controls(ctrl: &[LdapControl]) -> Result<SearchControls, LdapResult> {
                         "as-of control value must be a sequence number or RFC 3339 time",
                     )
                 })?);
+                c.as_of_raw = Some(v.as_bytes().to_vec());
             }
             LdapControl::SimplePagedResults { size, cookie } => {
-                let offset = if cookie.is_empty() {
-                    0
-                } else {
-                    std::str::from_utf8(cookie)
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| {
-                            result(
-                                LdapResultCode::UnwillingToPerform,
-                                "invalid paged results cookie",
-                            )
-                        })?
-                };
-                c.paged = Some((usize::try_from(*size).unwrap_or(0), offset));
+                c.paged = Some((usize::try_from(*size).unwrap_or(0), cookie.clone()));
             }
             LdapControl::Unknown {
                 oid,
@@ -410,55 +406,192 @@ enum After {
 }
 
 /// The entries one search answer carries, its result code, and the paged-results control:
-/// a page of the result when the client pages (RFC 2696; the cookie is the offset into the
-/// stably sorted list), else at most the client's `sizelimit`. A cut by the server's limits
-/// (`ended`) is sizeLimitExceeded or timeLimitExceeded (RFC 4511 §4.5.1); when paging, a size
-/// cut is reported once, on the last page.
+/// at most the client's `sizelimit` when not paging. A cut by the server's limits (`ended`) is
+/// sizeLimitExceeded or timeLimitExceeded (RFC 4511 §4.5.1).
 fn shape_results(
     mut entries: Vec<Entry>,
     ended: SearchEnd,
-    paged: Option<(usize, usize)>,
     sizelimit: usize,
-) -> (Vec<Entry>, LdapResultCode, Option<LdapControl>) {
+) -> (Vec<Entry>, LdapResultCode) {
     let mut code = match ended {
         SearchEnd::Complete => LdapResultCode::Success,
         SearchEnd::SizeLimit => LdapResultCode::SizeLimitExceeded,
         SearchEnd::TimeLimit => LdapResultCode::TimeLimitExceeded,
     };
-    let Some((size, offset)) = paged else {
-        if sizelimit > 0 && entries.len() > sizelimit {
-            entries.truncate(sizelimit);
-            if code == LdapResultCode::Success {
-                code = LdapResultCode::SizeLimitExceeded;
-            }
+    if sizelimit > 0 && entries.len() > sizelimit {
+        entries.truncate(sizelimit);
+        if code == LdapResultCode::Success {
+            code = LdapResultCode::SizeLimitExceeded;
         }
-        return (entries, code, None);
-    };
+    }
+    (entries, code)
+}
+
+/// One page of a paged result (RFC 2696). `entries` is the whole result in the sort order, as
+/// the search returned it (after the size cap and the client's sizelimit). The page starts after
+/// the entry whose sort key is `after` (None: the first page) and holds at most `size` entries;
+/// `sizelimit` (0: none) caps the whole result, as it does without paging. Returns the page, its result code, the result's size (the entry count, used as the control's
+/// estimate), and the sort key of the page's last entry when more pages follow.
+fn page_of(
+    mut entries: Vec<Entry>,
+    mut ended: SearchEnd,
+    after: Option<&[u8]>,
+    size: usize,
+    sizelimit: usize,
+) -> (Vec<Entry>, LdapResultCode, usize, Option<Vec<u8>>) {
+    entries.sort_by(|a, b| paging::sort_key_cmp(&a.dn, b.dn.as_bytes()));
+    if sizelimit > 0 && entries.len() > sizelimit {
+        entries.truncate(sizelimit);
+        if ended == SearchEnd::Complete {
+            ended = SearchEnd::SizeLimit;
+        }
+    }
+    let start = after.map_or(0, |key| {
+        entries.partition_point(|e| paging::sort_key_cmp(&e.dn, key) != std::cmp::Ordering::Greater)
+    });
     let total = entries.len();
-    let end = if size == 0 {
-        offset
-    } else {
-        (offset + size).min(total)
+    let end = (start + size).min(total);
+    let more = end > start && end < total && ended != SearchEnd::TimeLimit;
+    let next = more.then(|| entries[end - 1].dn.as_bytes().to_vec());
+    let page: Vec<Entry> = entries.into_iter().skip(start).take(end - start).collect();
+    let mut code = match ended {
+        SearchEnd::Complete => LdapResultCode::Success,
+        SearchEnd::SizeLimit => LdapResultCode::SizeLimitExceeded,
+        SearchEnd::TimeLimit => LdapResultCode::TimeLimitExceeded,
     };
-    let page = entries
-        .into_iter()
-        .skip(offset)
-        .take(end.saturating_sub(offset))
-        .collect();
-    // A time cut ends a paged search: the next page would re-run it and might be cut elsewhere.
-    let cookie = if size > 0 && end < total && ended != SearchEnd::TimeLimit {
-        end.to_string().into_bytes()
-    } else {
-        vec![]
-    };
-    if !cookie.is_empty() && code == LdapResultCode::SizeLimitExceeded {
+    // A size cut is reported once, on the last page.
+    if more && code == LdapResultCode::SizeLimitExceeded {
         code = LdapResultCode::Success;
     }
-    let ctl = LdapControl::SimplePagedResults {
+    (page, code, total, next)
+}
+
+/// Every request field except msgid, cookie and pageSize (RFC 2696 section 3), plus the
+/// principal: a page must repeat them exactly. The as-of control is pinned by the cookie instead.
+fn request_context(s: &LdapSearchRequest, manage_dsa_it: bool, who: &Principal) -> [u8; 32] {
+    paging::context(&(
+        &s.base,
+        &s.scope,
+        &s.aliases,
+        s.sizelimit,
+        s.timelimit,
+        s.typesonly,
+        &s.filter,
+        &s.attrs,
+        manage_dsa_it,
+        who,
+    ))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// One page of a paged search (RFC 2696): the entries, the continuation references, the result
+/// code and the paged-results control. Page 1 pins the snapshot (the head, or the as-of
+/// control's sequence or time) into the cookie; later pages read that snapshot, and wait a little
+/// if this member has not applied it yet.
+#[allow(clippy::too_many_arguments)]
+async fn paged_reply(
+    dir: &Arc<Directory>,
+    who: &Principal,
+    s: &LdapSearchRequest,
+    filter: &Filter,
+    scope: Scope,
+    ctl: &SearchControls,
+    size: usize,
+    cookie: &[u8],
+    opts: &Options,
+) -> Result<(Vec<Entry>, Vec<String>, LdapResultCode, LdapControl), LdapResult> {
+    let size = size.min(paging::MAX_PAGE_SIZE);
+    let ctx = request_context(s, ctl.manage_dsa_it, who);
+    let as_of = paging::as_of_digest(ctl.as_of_raw.as_deref());
+    let head = || dir.store().head().unwrap_or(0);
+    let pin = if cookie.is_empty() {
+        let seq = match ctl.as_of {
+            None => head(),
+            Some(AsOf::Seq(n)) => n.min(head()),
+            Some(AsOf::TimeMs(t)) => dir
+                .store()
+                .seq_at_time(t)
+                .map_err(|e| error_result(&DirError::from(e)))?,
+        };
+        paging::Pin {
+            seq,
+            issued: unix_now(),
+            as_of,
+            ctx,
+            after: vec![],
+        }
+    } else {
+        let pin = opts.paging.open(cookie, unix_now()).map_err(|e| match e {
+            paging::CookieError::Invalid => result(
+                LdapResultCode::UnwillingToPerform,
+                "paged results cookie invalid; start the search again",
+            ),
+            paging::CookieError::Expired => result(
+                LdapResultCode::UnwillingToPerform,
+                "paged search expired; start again",
+            ),
+        })?;
+        if ctl.as_of_raw.is_some() && pin.as_of != as_of {
+            return Err(result(
+                LdapResultCode::ProtocolError,
+                "as-of control differs from the search that issued this paged result",
+            ));
+        }
+        if pin.ctx != ctx {
+            return Err(result(
+                LdapResultCode::UnwillingToPerform,
+                "paged results cookie invalid; start the search again",
+            ));
+        }
+        if !opts.paging.caught_up(pin.seq, head).await {
+            return Err(result(
+                LdapResultCode::Busy,
+                "this server has not applied the search's snapshot yet; retry",
+            ));
+        }
+        pin
+    };
+    let (d, p, base, attrs) = (dir.clone(), who.clone(), s.base.clone(), s.attrs.clone());
+    let (filter, seq, manage) = (filter.clone(), pin.seq, ctl.manage_dsa_it);
+    let (entries, refs, ended) = blocking(move || {
+        d.search_bounded(
+            &p,
+            &base,
+            scope,
+            &filter,
+            &attrs,
+            Some(AsOf::Seq(seq)),
+            manage,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| error_result(&e))?;
+    let sizelimit = usize::try_from(s.sizelimit).unwrap_or(0);
+    let after = (!pin.after.is_empty()).then_some(pin.after.as_slice());
+    let (page, code, total, next) = page_of(entries, ended, after, size, sizelimit);
+    let cookie = match next {
+        None => vec![],
+        Some(after) => opts
+            .paging
+            .seal(&paging::Pin { after, ..pin })
+            .ok_or_else(|| {
+                result(
+                    LdapResultCode::UnwillingToPerform,
+                    "paged results: a sort key is too long for a cookie",
+                )
+            })?,
+    };
+    let ctrl = LdapControl::SimplePagedResults {
         size: total as i64,
         cookie,
     };
-    (page, code, Some(ctl))
+    Ok((page, refs, code, ctrl))
 }
 
 /// Handle one request.
@@ -609,15 +742,66 @@ async fn process(
                 LdapSearchScope::Children => Scope::Children,
             };
             let filter = to_filter(&s.filter);
+            if let Some((size, cookie)) = ctl.paged.clone() {
+                // pageSize 0 abandons the paged result (RFC 2696 section 3): no search runs.
+                if size == 0 {
+                    let done = LdapMsg {
+                        msgid: id,
+                        op: LdapOp::SearchResultDone(result(LdapResultCode::Success, "")),
+                        ctrl: vec![LdapControl::SimplePagedResults {
+                            size: 0,
+                            cookie: vec![],
+                        }],
+                    };
+                    return ("search", vec![done], After::Continue);
+                }
+                let reply = paged_reply(
+                    &d,
+                    &who.clone(),
+                    &s,
+                    &filter,
+                    scope,
+                    &ctl,
+                    size,
+                    &cookie,
+                    opts,
+                )
+                .await;
+                let out =
+                    match reply {
+                        Ok((entries, refs, code, ctrl)) => {
+                            let mut out = Vec::new();
+                            for uri in refs {
+                                out.push(msg(
+                                    id,
+                                    LdapOp::SearchResultReference(
+                                        ldap3_proto::proto::LdapSearchResultReference {
+                                            uris: vec![uri],
+                                        },
+                                    ),
+                                ));
+                            }
+                            out.extend(entries.into_iter().map(|e| {
+                                msg(id, LdapOp::SearchResultEntry(to_wire(e, s.typesonly)))
+                            }));
+                            out.push(LdapMsg {
+                                msgid: id,
+                                op: LdapOp::SearchResultDone(result(code, "")),
+                                ctrl: vec![ctrl],
+                            });
+                            out
+                        }
+                        Err(res) => vec![msg(id, LdapOp::SearchResultDone(res))],
+                    };
+                return ("search", out, After::Continue);
+            }
             let p = who.clone();
             let (as_of, manage) = (ctl.as_of, ctl.manage_dsa_it);
-            let paged = ctl.paged.is_some();
             let r = blocking(move || {
-                d.search_bounded(&p, &s.base, scope, &filter, &s.attrs, as_of, manage, paged)
+                d.search_bounded(&p, &s.base, scope, &filter, &s.attrs, as_of, manage, false)
             })
             .await;
             let mut out = Vec::new();
-            let mut done_ctrl = vec![];
             let done = match r {
                 Ok((mut entries, refs, ended)) => {
                     // Continuation references for subtrees held by other servers (RFC 3296).
@@ -629,14 +813,9 @@ async fn process(
                             ),
                         ));
                     }
-                    let (page, code, paged) = shape_results(
-                        entries,
-                        ended,
-                        ctl.paged,
-                        usize::try_from(s.sizelimit).unwrap_or(0),
-                    );
+                    let (page, code) =
+                        shape_results(entries, ended, usize::try_from(s.sizelimit).unwrap_or(0));
                     entries = page;
-                    done_ctrl.extend(paged);
                     out.extend(
                         entries
                             .into_iter()
@@ -649,7 +828,7 @@ async fn process(
             out.push(LdapMsg {
                 msgid: id,
                 op: LdapOp::SearchResultDone(done),
-                ctrl: done_ctrl,
+                ctrl: vec![],
             });
             ("search", out, After::Continue)
         }
@@ -1144,6 +1323,7 @@ pub fn tls_acceptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ldap3_proto::proto::LdapDerefAliases;
 
     #[test]
     fn password_modify_ber() {
@@ -1177,33 +1357,157 @@ mod tests {
         let es = |n: usize| -> Vec<Entry> {
             (0..n).map(|i| Entry::new(format!("cn={i},dc=x"))).collect()
         };
-        let cookie = |c: &Option<LdapControl>| match c {
-            Some(LdapControl::SimplePagedResults { cookie, .. }) => cookie.clone(),
-            _ => panic!("no paged control"),
-        };
         // Not paged: the server's cut, or the client's sizelimit, is sizeLimitExceeded.
-        let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, None, 0);
-        assert_eq!((e.len(), c, p.is_none()), (5, SizeLimitExceeded, true));
-        let (e, c, _) = shape_results(es(5), SearchEnd::Complete, None, 2);
+        let (e, c) = shape_results(es(5), SearchEnd::SizeLimit, 0);
+        assert_eq!((e.len(), c), (5, SizeLimitExceeded));
+        let (e, c) = shape_results(es(5), SearchEnd::Complete, 2);
         assert_eq!((e.len(), c), (2, SizeLimitExceeded));
-        let (e, c, _) = shape_results(es(5), SearchEnd::Complete, None, 0);
+        let (e, c) = shape_results(es(5), SearchEnd::Complete, 0);
         assert_eq!((e.len(), c), (5, Success));
         // A time cut keeps its own code, with what was found.
-        let (e, c, _) = shape_results(es(3), SearchEnd::TimeLimit, None, 2);
+        let (e, c) = shape_results(es(3), SearchEnd::TimeLimit, 2);
         assert_eq!((e.len(), c), (2, TimeLimitExceeded));
-        // Paged and cut by size: Success on every page but the last.
-        let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, Some((2, 0)), 0);
-        assert_eq!((e.len(), c, cookie(&p)), (2, Success, b"2".to_vec()));
-        let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, Some((2, 2)), 0);
-        assert_eq!((e.len(), c, cookie(&p)), (2, Success, b"4".to_vec()));
-        let (e, c, p) = shape_results(es(5), SearchEnd::SizeLimit, Some((2, 4)), 0);
-        assert_eq!((e.len(), c, cookie(&p)), (1, SizeLimitExceeded, vec![]));
-        // Paged and cut by time: the error, and no cookie (the paged search ends here).
-        let (_, c, p) = shape_results(es(5), SearchEnd::TimeLimit, Some((2, 0)), 0);
-        assert_eq!((c, cookie(&p)), (TimeLimitExceeded, vec![]));
-        // Paged and complete: Success throughout.
-        let (_, c, p) = shape_results(es(3), SearchEnd::Complete, Some((5, 0)), 0);
-        assert_eq!((c, cookie(&p)), (Success, vec![]));
+    }
+
+    /// The DNs of a page, for readable assertions.
+    fn dns(page: &[Entry]) -> Vec<&str> {
+        page.iter().map(|e| e.dn.as_str()).collect()
+    }
+
+    #[test]
+    fn pages_follow_the_sort_key_and_report_the_size_cut_once() {
+        use LdapResultCode::{SizeLimitExceeded, Success, TimeLimitExceeded};
+        let es = |n: usize| -> Vec<Entry> {
+            (0..n).map(|i| Entry::new(format!("cn={i},dc=x"))).collect()
+        };
+        // Page 1, then 2 after the last key of each page.
+        let (p, c, total, next) = page_of(es(5), SearchEnd::SizeLimit, None, 2, 0);
+        assert_eq!(
+            (dns(&p), c, total),
+            (vec!["cn=0,dc=x", "cn=1,dc=x"], Success, 5)
+        );
+        let next = next.unwrap();
+        let (p, c, _, _) = page_of(es(5), SearchEnd::SizeLimit, Some(&next), 2, 0);
+        assert_eq!((dns(&p), c), (vec!["cn=2,dc=x", "cn=3,dc=x"], Success));
+        let (p, c, _, next) = page_of(es(5), SearchEnd::SizeLimit, Some(b"cn=3,dc=x"), 2, 0);
+        // The last page carries the size cut.
+        assert_eq!(
+            (dns(&p), c, next),
+            (vec!["cn=4,dc=x"], SizeLimitExceeded, None)
+        );
+        // A time cut ends the paged search with no cookie.
+        let (p, c, _, next) = page_of(es(5), SearchEnd::TimeLimit, None, 2, 0);
+        assert_eq!((p.len(), c, next), (2, TimeLimitExceeded, None));
+        // Complete and fits: Success, no cookie.
+        let (p, c, total, next) = page_of(es(3), SearchEnd::Complete, None, 500, 0);
+        assert_eq!((p.len(), c, total, next), (3, Success, 3, None));
+    }
+
+    #[test]
+    fn pages_sort_by_length_then_dn_and_honour_the_client_sizelimit() {
+        use LdapResultCode::SizeLimitExceeded;
+        let entries = vec![
+            Entry::new("cn=10,dc=x"),
+            Entry::new("cn=9,dc=x"),
+            Entry::new("cn=1,dc=x"),
+        ];
+        let (p, _, _, _) = page_of(entries.clone(), SearchEnd::Complete, None, 500, 0);
+        assert_eq!(dns(&p), vec!["cn=1,dc=x", "cn=9,dc=x", "cn=10,dc=x"]);
+        // The client's sizelimit caps the whole result, as it does without paging.
+        let (p, c, total, next) = page_of(entries, SearchEnd::Complete, None, 500, 2);
+        assert_eq!(
+            (dns(&p), c, total, next),
+            (vec!["cn=1,dc=x", "cn=9,dc=x"], SizeLimitExceeded, 2, None)
+        );
+    }
+
+    #[test]
+    fn controls_parse_as_of_and_refuse_unknown_critical_ones() {
+        use LdapResultCode::{ProtocolError, UnavailableCriticalExtension};
+        let as_of = |v: &str| LdapControl::Unknown {
+            oid: AS_OF_CONTROL_OID.into(),
+            criticality: false,
+            value: Some(v.as_bytes().to_vec()),
+        };
+        let c = search_controls(&[as_of("7")]).ok().unwrap();
+        assert_eq!(
+            (c.as_of, c.as_of_raw),
+            (Some(AsOf::Seq(7)), Some(b"7".to_vec()))
+        );
+        assert_eq!(
+            search_controls(&[as_of("nope")]).err().unwrap().code,
+            ProtocolError
+        );
+        let unknown = |critical| LdapControl::Unknown {
+            oid: "1.2.3".into(),
+            criticality: critical,
+            value: None,
+        };
+        assert_eq!(
+            search_controls(&[unknown(true)]).err().unwrap().code,
+            UnavailableCriticalExtension
+        );
+        assert!(search_controls(&[unknown(false)]).is_ok());
+    }
+
+    #[test]
+    fn request_context_changes_with_every_field() {
+        let base = LdapSearchRequest {
+            base: "dc=x".into(),
+            scope: LdapSearchScope::Subtree,
+            aliases: LdapDerefAliases::Never,
+            sizelimit: 0,
+            timelimit: 0,
+            typesonly: false,
+            filter: LdapFilter::Present("objectClass".into()),
+            attrs: vec!["cn".into()],
+        };
+        let who = Principal::User("uid=a,dc=x".into());
+        let c0 = request_context(&base, false, &who);
+        assert_eq!(c0, request_context(&base, false, &who));
+        let changed = vec![
+            LdapSearchRequest {
+                base: "dc=y".into(),
+                ..base.clone()
+            },
+            LdapSearchRequest {
+                scope: LdapSearchScope::OneLevel,
+                ..base.clone()
+            },
+            LdapSearchRequest {
+                aliases: LdapDerefAliases::Always,
+                ..base.clone()
+            },
+            LdapSearchRequest {
+                sizelimit: 3,
+                ..base.clone()
+            },
+            LdapSearchRequest {
+                timelimit: 3,
+                ..base.clone()
+            },
+            LdapSearchRequest {
+                typesonly: true,
+                ..base.clone()
+            },
+            LdapSearchRequest {
+                filter: LdapFilter::Present("cn".into()),
+                ..base.clone()
+            },
+            LdapSearchRequest {
+                attrs: vec![],
+                ..base.clone()
+            },
+        ];
+        for s in &changed {
+            assert_ne!(request_context(s, false, &who), c0);
+        }
+        assert_ne!(request_context(&base, true, &who), c0);
+        assert_ne!(
+            request_context(&base, false, &Principal::User("uid=b,dc=x".into())),
+            c0
+        );
+        assert_ne!(request_context(&base, false, &Principal::Anonymous), c0);
     }
 
     #[test]
@@ -1226,6 +1530,7 @@ mod tests {
 mod ppolicy_tests {
     use super::*;
     use bytes::BytesMut;
+    use ldap3_proto::proto::LdapDerefAliases;
     use ldap3_proto::proto::{LdapBindRequest, SaslCredentials};
     use talaan_core::domain::event::replay;
     use talaan_core::{DirectoryEvent, EntryStore, PendingEvent, StoreError};
@@ -1367,6 +1672,173 @@ mod ppolicy_tests {
         assert!(d.must_change_password(BOB));
         assert!(!d.must_change_password(ANN));
         Arc::new(d)
+    }
+
+    fn all_people_search() -> LdapSearchRequest {
+        LdapSearchRequest {
+            base: SUFFIX.into(),
+            scope: LdapSearchScope::Subtree,
+            aliases: LdapDerefAliases::Never,
+            sizelimit: 0,
+            timelimit: 0,
+            typesonly: false,
+            filter: LdapFilter::Present("objectClass".into()),
+            attrs: vec![],
+        }
+    }
+
+    /// Run one page of `s` with `cookie`; returns the page's DNs, the next cookie and the code.
+    async fn page(
+        d: &Arc<Directory>,
+        who: &Principal,
+        s: &LdapSearchRequest,
+        size: i64,
+        cookie: Vec<u8>,
+        opts: &Options,
+    ) -> Result<(Vec<String>, Vec<u8>, LdapResultCode), LdapResult> {
+        let ctl = search_controls(&[LdapControl::SimplePagedResults { size, cookie }])
+            .ok()
+            .unwrap();
+        let (size, cookie) = ctl.paged.clone().unwrap();
+        let (entries, _, code, ctrl) = paged_reply(
+            d,
+            who,
+            s,
+            &to_filter(&s.filter),
+            Scope::Sub,
+            &ctl,
+            size,
+            &cookie,
+            opts,
+        )
+        .await?;
+        let LdapControl::SimplePagedResults { cookie, .. } = ctrl else {
+            panic!("a page always carries the paged control");
+        };
+        Ok((entries.into_iter().map(|e| e.dn).collect(), cookie, code))
+    }
+
+    #[tokio::test]
+    async fn paged_results_pin_the_snapshot_and_refuse_edited_cookies() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        for uid in ["c1", "c2", "c3", "c4", "c5"] {
+            d.add(&a, person(uid)).unwrap();
+        }
+        let before = d
+            .search_bounded(
+                &a,
+                SUFFIX,
+                Scope::Sub,
+                &to_filter(&s.filter),
+                &[],
+                None,
+                false,
+                false,
+            )
+            .unwrap()
+            .0;
+        let (first, cookie, code) = page(&d, &a, &s, 2, vec![], &opts).await.unwrap();
+        assert_eq!(
+            (first.len(), code, cookie.is_empty()),
+            (2, LdapResultCode::Success, false)
+        );
+        // A write between pages: the rest of the result still comes from the page-1 snapshot.
+        d.add(&a, person("zed")).unwrap();
+        let mut seen = first;
+        let mut cookie = cookie;
+        // Tampering with the cookie is refused, not answered.
+        let mut bad = cookie.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            page(&d, &a, &s, 2, bad, &opts).await.err().unwrap().code,
+            LdapResultCode::UnwillingToPerform
+        );
+        // A different request with the cookie is refused (its context differs).
+        let other = LdapSearchRequest {
+            typesonly: true,
+            ..s.clone()
+        };
+        assert_eq!(
+            page(&d, &a, &other, 2, cookie.clone(), &opts)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            LdapResultCode::UnwillingToPerform
+        );
+        // A different principal with the cookie is refused too.
+        let ann = Principal::User(ANN.into());
+        assert_eq!(
+            page(&d, &ann, &s, 2, cookie.clone(), &opts)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            LdapResultCode::UnwillingToPerform
+        );
+        // Pages in turn: each DN once, no zed (added after page 1), the whole snapshot.
+        loop {
+            let (dns, next, _) = page(&d, &a, &s, 2, cookie, &opts).await.unwrap();
+            seen.extend(dns);
+            cookie = next;
+            if cookie.is_empty() {
+                break;
+            }
+        }
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "no duplicates");
+        assert!(
+            !seen.iter().any(|dn| dn.contains("zed")),
+            "zed was added after page 1"
+        );
+        assert_eq!(seen.len(), before.len());
+    }
+
+    #[tokio::test]
+    async fn paged_as_of_mismatch_and_size_are_refused() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        let (_, cookie, _) = page(&d, &a, &s, 1, vec![], &opts).await.unwrap();
+        // A cookie is not reusable with a different as-of control, but it is with none.
+        let ctl_with_asof = search_controls(&[
+            LdapControl::Unknown {
+                oid: AS_OF_CONTROL_OID.into(),
+                criticality: false,
+                value: Some(b"1".to_vec()),
+            },
+            LdapControl::SimplePagedResults {
+                size: 1,
+                cookie: cookie.clone(),
+            },
+        ])
+        .ok()
+        .unwrap();
+        let (size, cookie_bytes) = ctl_with_asof.paged.clone().unwrap();
+        let err = paged_reply(
+            &d,
+            &a,
+            &s,
+            &to_filter(&s.filter),
+            Scope::Sub,
+            &ctl_with_asof,
+            size,
+            &cookie_bytes,
+            &opts,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.code, LdapResultCode::ProtocolError);
+        // The clamp: a huge pageSize is served as MAX_PAGE_SIZE rows.
+        let (page_one, _, _) = page(&d, &a, &s, 100_000, vec![], &opts).await.unwrap();
+        assert!(page_one.len() <= paging::MAX_PAGE_SIZE);
     }
 
     async fn bind(d: &Arc<Directory>, dn: &str, pw: &str, ppolicy: bool) -> LdapMsg {
