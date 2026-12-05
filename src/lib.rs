@@ -1853,9 +1853,91 @@ mod ppolicy_tests {
         .err()
         .unwrap();
         assert_eq!(err.code, LdapResultCode::ProtocolError);
-        // The clamp: a huge pageSize is served as MAX_PAGE_SIZE rows.
-        let (page_one, _, _) = page(&d, &a, &s, 100_000, vec![], &opts).await.unwrap();
-        assert!(page_one.len() <= paging::MAX_PAGE_SIZE);
+    }
+
+    /// More entries than the clamp, so a huge pageSize really is cut: 100000 asks for every
+    /// page at once, and each page must still be at most MAX_PAGE_SIZE rows.
+    #[tokio::test]
+    async fn page_size_is_clamped_to_500_on_every_page() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        for i in 0..600 {
+            // No password: 600 hashes would make the test slow for nothing.
+            let uid = format!("bulk{i:03}");
+            let e = Entry::new(format!("uid={uid},ou=people,dc=x"))
+                .with("objectClass", &["inetOrgPerson"])
+                .with("cn", &[uid.as_str()])
+                .with("sn", &[uid.as_str()]);
+            d.add(&a, e).unwrap();
+        }
+        let (first, mut cookie, code) = page(&d, &a, &s, 100_000, vec![], &opts).await.unwrap();
+        assert_eq!(code, LdapResultCode::Success);
+        assert_eq!(first.len(), paging::MAX_PAGE_SIZE);
+        assert!(!cookie.is_empty(), "600 entries: a second page follows");
+        let mut seen = first;
+        loop {
+            let (dns, next, _) = page(&d, &a, &s, 100_000, cookie, &opts).await.unwrap();
+            assert!(dns.len() <= paging::MAX_PAGE_SIZE);
+            seen.extend(dns);
+            cookie = next;
+            if cookie.is_empty() {
+                break;
+            }
+        }
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "no duplicates across pages");
+        assert!(
+            seen.len() >= 600,
+            "every bulk entry is paged: {}",
+            seen.len()
+        );
+    }
+
+    /// Two members of one cluster hold Paging keys from the same secret, so a cookie made by
+    /// one is accepted by the other on the next page.
+    #[tokio::test]
+    async fn a_cookie_from_one_member_is_accepted_by_another_with_the_same_key() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let member_a = Options {
+            paging: Arc::new(Paging::with_key(&[9; 32])),
+            ..Options::default()
+        };
+        let member_b = Options {
+            paging: Arc::new(Paging::with_key(&[9; 32])),
+            ..Options::default()
+        };
+        for uid in ["m1", "m2", "m3"] {
+            d.add(&a, person(uid)).unwrap();
+        }
+        let (first, cookie, _) = page(&d, &a, &s, 2, vec![], &member_a).await.unwrap();
+        let (second, _, code) = page(&d, &a, &s, 2, cookie.clone(), &member_b)
+            .await
+            .unwrap();
+        assert_eq!(code, LdapResultCode::Success);
+        assert!(!second.is_empty());
+        assert!(
+            second.iter().all(|dn| !first.contains(dn)),
+            "page 2 from member B does not repeat page 1 from member A"
+        );
+        // A member with a different key refuses the same cookie.
+        let stranger = Options {
+            paging: Arc::new(Paging::with_key(&[8; 32])),
+            ..Options::default()
+        };
+        assert_eq!(
+            page(&d, &a, &s, 2, cookie, &stranger)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            LdapResultCode::UnwillingToPerform
+        );
     }
 
     /// Like `page`, with an as-of control sent alongside (or not, for `None`).
