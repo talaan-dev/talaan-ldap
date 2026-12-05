@@ -16,7 +16,7 @@ default = ["tls"]
 tls = ["dep:tokio-rustls", "dep:x509-parser"]
 
 [dependencies]
-talaan-proxy = { version = "0.4.0", git = "https://github.com/talaan-dev/talaan-proxy", tag = "v0.4.0" }
+talaan-proxy = "0.4.0"
 talaan-core = "0.4.21"
 futures = "0.3.34"
 ldap3_proto = "0.9.0"

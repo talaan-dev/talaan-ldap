@@ -859,7 +859,8 @@ dependencies = [
 [[package]]
 name = "talaan-proxy"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-proxy?tag=v0.4.0#ae7b5103b07144f65184ed03b37eeda568a3528b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a1da73b912094e3d851cedadf31719b990a7371635b411ecc6c3eda138b2d5a"
 dependencies = [
  "tokio",
  "tracing",

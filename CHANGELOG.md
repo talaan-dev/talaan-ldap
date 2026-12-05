@@ -13,7 +13,7 @@ All notable changes to this project are documented here. The format follows
 - A page size above 500 is served as 500. A page size of 0 abandons the paged result without running the search.
 - A paged search honours the client's sizelimit, as an unpaged one does. Its sizeLimitExceeded is reported on the last page.
 - A page that needs a snapshot this server has not applied yet waits up to 2 s for it, then returns busy (51). At most 64 pages wait at once.
-- The cookie key comes from `Options::paging`: a cluster derives it from its shared secret (`Paging::from_cluster_secret`), so a cookie works on every member. Without it, the key is random for the process and cookies end at restart.
+- The cookie key comes from `Options::paging`: a cluster derives it from its shared secret (`Paging::from_secret`), so a cookie works on every member. Without it, the key is random for the process and cookies end at restart.
 
 ## [0.5.0] - 2026-12-05
 

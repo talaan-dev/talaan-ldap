@@ -57,9 +57,9 @@ impl Paging {
         Self::with_key(key)
     }
 
-    /// Cluster mode: every member derives the same key from the shared cluster secret, so a
-    /// cookie from one member works on any other.
-    pub fn from_cluster_secret(secret: &[u8]) -> Self {
+    /// A key derived (HKDF-SHA256) from a shared secret of at least 32 bytes: the cluster secret
+    /// in cluster mode, so every member derives the same key and a cookie works on any member.
+    pub fn from_secret(secret: &[u8]) -> Self {
         Self::with_key(hkdf_sha256(&[0u8; 32], secret, LABEL))
     }
 
@@ -283,15 +283,12 @@ mod tests {
 
     #[test]
     fn cluster_key_is_shared_and_label_bound() {
-        let a = Paging::from_cluster_secret(&[9; 32]);
-        let b = Paging::from_cluster_secret(&[9; 32]);
+        let a = Paging::from_secret(&[9; 32]);
+        let b = Paging::from_secret(&[9; 32]);
         assert_eq!(a.fingerprint(), b.fingerprint());
         let c = a.seal(&pin(b"x")).unwrap();
         assert!(b.open(&c, 1_000).is_ok());
-        assert_ne!(
-            Paging::from_cluster_secret(&[8; 32]).fingerprint(),
-            a.fingerprint()
-        );
+        assert_ne!(Paging::from_secret(&[8; 32]).fingerprint(), a.fingerprint());
     }
 
     #[test]
