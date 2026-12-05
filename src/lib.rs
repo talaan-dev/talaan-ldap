@@ -264,7 +264,14 @@ fn search_controls(ctrl: &[LdapControl]) -> Result<SearchControls, LdapResult> {
                 c.as_of_raw = Some(v.as_bytes().to_vec());
             }
             LdapControl::SimplePagedResults { size, cookie } => {
-                c.paged = Some((usize::try_from(*size).unwrap_or(0), cookie.clone()));
+                // RFC 2696 section 3: a negative pageSize is a protocol error, not an abandon.
+                let size = usize::try_from(*size).map_err(|_| {
+                    result(
+                        LdapResultCode::ProtocolError,
+                        "pageSize must not be negative",
+                    )
+                })?;
+                c.paged = Some((size, cookie.clone()));
             }
             LdapControl::Unknown {
                 oid,
@@ -508,16 +515,16 @@ async fn paged_reply(
     let size = size.min(paging::MAX_PAGE_SIZE);
     let ctx = request_context(s, ctl.manage_dsa_it, who);
     let as_of = paging::as_of_digest(ctl.as_of_raw.as_deref());
-    let head = || dir.store().head().unwrap_or(0);
     let pin = if cookie.is_empty() {
-        let seq = match ctl.as_of {
-            None => head(),
-            Some(AsOf::Seq(n)) => n.min(head()),
-            Some(AsOf::TimeMs(t)) => dir
-                .store()
-                .seq_at_time(t)
-                .map_err(|e| error_result(&DirError::from(e)))?,
-        };
+        // Store reads run on a blocking thread, never on the async workers.
+        let (d, asof) = (dir.clone(), ctl.as_of);
+        let seq = blocking(move || match asof {
+            None => Ok(d.store().head().unwrap_or(0)),
+            Some(AsOf::Seq(n)) => Ok(n.min(d.store().head().unwrap_or(0))),
+            Some(AsOf::TimeMs(t)) => d.store().seq_at_time(t).map_err(DirError::from),
+        })
+        .await
+        .map_err(|e| error_result(&e))?;
         paging::Pin {
             seq,
             issued: unix_now(),
@@ -536,7 +543,8 @@ async fn paged_reply(
                 "paged search expired; start again",
             ),
         })?;
-        if ctl.as_of_raw.is_some() && pin.as_of != as_of {
+        // Strict: the as-of control must be the same on every page of one search, or absent on all.
+        if pin.as_of != as_of {
             return Err(result(
                 LdapResultCode::ProtocolError,
                 "as-of control differs from the search that issued this paged result",
@@ -548,7 +556,12 @@ async fn paged_reply(
                 "paged results cookie invalid; start the search again",
             ));
         }
-        if !opts.paging.caught_up(pin.seq, head).await {
+        let d = dir.clone();
+        if !opts
+            .paging
+            .caught_up(pin.seq, move || d.store().head().unwrap_or(0))
+            .await
+        {
             return Err(result(
                 LdapResultCode::Busy,
                 "this server has not applied the search's snapshot yet; retry",
@@ -558,6 +571,7 @@ async fn paged_reply(
     };
     let (d, p, base, attrs) = (dir.clone(), who.clone(), s.base.clone(), s.attrs.clone());
     let (filter, seq, manage) = (filter.clone(), pin.seq, ctl.manage_dsa_it);
+    let first_page = pin.after.is_empty();
     let (entries, refs, ended) = blocking(move || {
         d.search_bounded(
             &p,
@@ -572,6 +586,9 @@ async fn paged_reply(
     })
     .await
     .map_err(|e| error_result(&e))?;
+    // Continuation references are read from current state (core has no as-of for them), so they
+    // are returned on the first page only and not repeated on every page.
+    let refs = if first_page { refs } else { vec![] };
     let sizelimit = usize::try_from(s.sizelimit).unwrap_or(0);
     let after = (!pin.after.is_empty()).then_some(pin.after.as_slice());
     let (page, code, total, next) = page_of(entries, ended, after, size, sizelimit);
@@ -1839,6 +1856,269 @@ mod ppolicy_tests {
         // The clamp: a huge pageSize is served as MAX_PAGE_SIZE rows.
         let (page_one, _, _) = page(&d, &a, &s, 100_000, vec![], &opts).await.unwrap();
         assert!(page_one.len() <= paging::MAX_PAGE_SIZE);
+    }
+
+    /// Like `page`, with an as-of control sent alongside (or not, for `None`).
+    async fn page_asof(
+        d: &Arc<Directory>,
+        who: &Principal,
+        s: &LdapSearchRequest,
+        size: i64,
+        cookie: Vec<u8>,
+        as_of: Option<&str>,
+        opts: &Options,
+    ) -> Result<(Vec<String>, Vec<u8>, LdapResultCode), LdapResult> {
+        let mut ctrls = vec![LdapControl::SimplePagedResults { size, cookie }];
+        if let Some(v) = as_of {
+            ctrls.push(LdapControl::Unknown {
+                oid: AS_OF_CONTROL_OID.into(),
+                criticality: false,
+                value: Some(v.as_bytes().to_vec()),
+            });
+        }
+        let ctl = search_controls(&ctrls).ok().unwrap();
+        let (size, cookie) = ctl.paged.clone().unwrap();
+        let (entries, _, code, ctrl) = paged_reply(
+            d,
+            who,
+            s,
+            &to_filter(&s.filter),
+            Scope::Sub,
+            &ctl,
+            size,
+            &cookie,
+            opts,
+        )
+        .await?;
+        let LdapControl::SimplePagedResults { cookie, .. } = ctrl else {
+            panic!("a page always carries the paged control");
+        };
+        Ok((entries.into_iter().map(|e| e.dn).collect(), cookie, code))
+    }
+
+    /// Run a whole search through `process` (the real request path) with a paged control.
+    async fn process_search(
+        d: &Arc<Directory>,
+        who: &mut Principal,
+        size: i64,
+    ) -> (Vec<LdapMsg>, LdapMsg) {
+        let req = LdapMsg {
+            msgid: 9,
+            op: LdapOp::SearchRequest(all_people_search()),
+            ctrl: vec![LdapControl::SimplePagedResults {
+                size,
+                cookie: vec![],
+            }],
+        };
+        let (_, mut out, _) = process(
+            d,
+            who,
+            Client::default(),
+            Transport::Plain,
+            &Options::default(),
+            None,
+            req,
+        )
+        .await;
+        let done = out.pop().unwrap();
+        (out, done)
+    }
+
+    #[tokio::test]
+    async fn page_size_zero_abandons_and_negative_is_a_protocol_error() {
+        let d = directory();
+        let mut a = Principal::Admin(ADMIN.into());
+        // Zero: no entries, success, and the control echoes size 0 with no cookie.
+        let (entries, done) = process_search(&d, &mut a, 0).await;
+        assert!(entries.is_empty(), "abandon must not return entries");
+        let LdapOp::SearchResultDone(res) = done.op else {
+            panic!("expected SearchResultDone");
+        };
+        assert_eq!(res.code, LdapResultCode::Success);
+        assert!(matches!(
+            done.ctrl.as_slice(),
+            [LdapControl::SimplePagedResults { size: 0, cookie }] if cookie.is_empty()
+        ));
+        // Negative: a protocol error, and nothing else is sent.
+        let (entries, done) = process_search(&d, &mut a, -1).await;
+        assert!(entries.is_empty());
+        let LdapOp::SearchResultDone(res) = done.op else {
+            panic!("expected SearchResultDone");
+        };
+        assert_eq!(res.code, LdapResultCode::ProtocolError);
+    }
+
+    #[tokio::test]
+    async fn a_page_for_an_unapplied_snapshot_gets_busy() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        // A cookie that pins a snapshot this member never reaches.
+        let ctl = search_controls(&[LdapControl::SimplePagedResults {
+            size: 2,
+            cookie: vec![],
+        }])
+        .ok()
+        .unwrap();
+        let pin = paging::Pin {
+            seq: 1_000_000,
+            issued: unix_now(),
+            as_of: paging::as_of_digest(None),
+            ctx: request_context(&s, ctl.manage_dsa_it, &a),
+            after: b"uid=zz,ou=people,dc=x".to_vec(),
+        };
+        let cookie = opts.paging.seal(&pin).unwrap();
+        // Waits the full lag wait, then busy (51).
+        let started = std::time::Instant::now();
+        let err = page(&d, &a, &s, 2, cookie.clone(), &opts)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, LdapResultCode::Busy);
+        assert!(started.elapsed() >= paging::LAG_WAIT);
+        // With every waiter slot taken, busy comes at once.
+        opts.paging
+            .waiters_for_test()
+            .store(paging::MAX_LAG_WAITERS, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let err = page(&d, &a, &s, 2, cookie, &opts).await.err().unwrap();
+        assert_eq!(err.code, LdapResultCode::Busy);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn a_group_removal_takes_effect_on_the_next_page() {
+        const HD: &str = "uid=hd,ou=people,dc=x";
+        const GROUP: &str = "cn=helpdesk,ou=groups,dc=x";
+        let d = Directory::new(
+            Arc::new(MemStore::default()),
+            vec![],
+            SUFFIX,
+            ADMIN,
+            ADMIN_PW,
+        )
+        .unwrap()
+        // Only group members may read (built-in user rules off), so membership decides the view.
+        .with_acl(
+            vec![
+                talaan_core::domain::acl::Rule::new(
+                    SUFFIX,
+                    &format!("group:{GROUP}"),
+                    &["read"],
+                    None,
+                )
+                .unwrap(),
+            ],
+            false,
+        );
+        d.bootstrap(&[SUFFIX.into()]).unwrap();
+        let d = Arc::new(d);
+        let a = Principal::Admin(ADMIN.into());
+        d.add(&a, person("hd")).unwrap();
+        d.add(&a, person("ann")).unwrap();
+        d.add(
+            &a,
+            Entry::new(GROUP)
+                .with("objectClass", &["groupOfNames"])
+                .with("cn", &["helpdesk"])
+                .with("member", &[HD]),
+        )
+        .unwrap();
+        let hd = Principal::User(HD.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        let (first, cookie, code) = page(&d, &hd, &s, 1, vec![], &opts).await.unwrap();
+        assert_eq!((first.len(), code), (1, LdapResultCode::Success));
+        assert!(!cookie.is_empty());
+        // Membership ends between pages: the next page sees nothing the group no longer grants.
+        d.delete(&a, GROUP).unwrap();
+        let (rest, _, _) = page(&d, &hd, &s, 1, cookie, &opts).await.unwrap();
+        assert!(rest.is_empty(), "a revoked member still reads: {rest:?}");
+    }
+
+    #[tokio::test]
+    async fn paging_with_a_time_as_of_pins_the_resolved_snapshot() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        let future = Some("2100-01-01T00:00:00Z");
+        let (first, mut cookie, _) = page_asof(&d, &a, &s, 2, vec![], future, &opts)
+            .await
+            .unwrap();
+        d.add(&a, person("late")).unwrap();
+        let mut seen = first;
+        while !cookie.is_empty() {
+            let (dns, next, _) = page_asof(&d, &a, &s, 2, cookie, future, &opts)
+                .await
+                .unwrap();
+            seen.extend(dns);
+            cookie = next;
+        }
+        assert!(!seen.iter().any(|dn| dn.contains("late")));
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len());
+    }
+
+    #[tokio::test]
+    async fn the_as_of_control_must_match_on_every_page_both_ways() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        // Started with an as-of control, continued without one.
+        let (_, cookie, _) = page_asof(&d, &a, &s, 1, vec![], Some("2100-01-01T00:00:00Z"), &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            page_asof(&d, &a, &s, 1, cookie, None, &opts)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            LdapResultCode::ProtocolError
+        );
+        // Started without, continued with one.
+        let (_, cookie, _) = page_asof(&d, &a, &s, 1, vec![], None, &opts).await.unwrap();
+        assert_eq!(
+            page_asof(&d, &a, &s, 1, cookie, Some("2100-01-01T00:00:00Z"), &opts)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            LdapResultCode::ProtocolError
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dn_of_a_thousand_bytes_pages() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        for n in 0..3 {
+            d.add(&a, person(&format!("{n}{}", "a".repeat(1000))))
+                .unwrap();
+        }
+        let mut cookie = vec![];
+        let mut seen = vec![];
+        loop {
+            let (dns, next, code) = page(&d, &a, &s, 1, cookie, &opts).await.unwrap();
+            assert_eq!(code, LdapResultCode::Success);
+            seen.extend(dns);
+            cookie = next;
+            if cookie.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(seen.iter().filter(|dn| dn.len() > 1000).count(), 3);
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len());
     }
 
     async fn bind(d: &Arc<Directory>, dn: &str, pw: &str, ppolicy: bool) -> LdapMsg {
