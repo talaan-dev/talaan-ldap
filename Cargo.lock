@@ -797,9 +797,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.21"
+version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "143111cffd13c32b15c39be867d9746fcb993e5f31e7b85fc408ae5adb860510"
+checksum = "5e8612a98f17b79f317590dc515f8343d940bb376d8c5066371fe040e55de1e0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -829,7 +829,8 @@ dependencies = [
 [[package]]
 name = "talaan-proxy"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-proxy?tag=v0.4.0#ae7b5103b07144f65184ed03b37eeda568a3528b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a1da73b912094e3d851cedadf31719b990a7371635b411ecc6c3eda138b2d5a"
 dependencies = [
  "tokio",
  "tracing",
