@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-07
+
+### Fixed
+- LDAP extensible matches go to talaan-core's Filter::extensible: the AD bitwise rules 1.2.840.113556.1.4.803/.804 are evaluated and `(attr:=v)` is an equality match. Needed with talaan-core 0.4.22, under which a NOT over an unevaluated match no longer matches every entry.
+
+### Changed
+- talaan-core 0.4.22.
+
 ## [0.4.2] - 2026-12-04
 
 ### Added
