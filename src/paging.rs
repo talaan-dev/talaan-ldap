@@ -61,10 +61,12 @@ impl std::fmt::Debug for Paging {
 
 impl Paging {
     /// A member with this key (for example the bytes of `ldap.paging_key_file`). HMAC takes a key
-    /// of any length; callers should pass at least 32 random bytes.
+    /// of any length; callers should pass at least 32 random bytes. The cookie MAC uses a subkey
+    /// derived from it, so a key file that another secret also uses does not make cookies an
+    /// oracle for that secret.
     pub fn with_key(key: &[u8]) -> Self {
         Self {
-            key: key.to_vec(),
+            key: hmac(key, &[b"talaan-ldap paging cookie key v1"]).to_vec(),
             waiters: AtomicUsize::new(0),
             polling: AtomicBool::new(false),
             head: watch::channel(0).0,
@@ -271,6 +273,14 @@ mod tests {
         let p = Paging::with_key(&[7; 32]);
         let c = p.seal(&pin(b"cn=a,dc=x")).unwrap();
         assert_eq!(p.open(&c, 1_000).unwrap(), pin(b"cn=a,dc=x"));
+    }
+
+    #[test]
+    fn the_mac_key_is_a_subkey_of_the_configured_bytes() {
+        let key = [7u8; 32];
+        let p = Paging::with_key(&key);
+        assert_ne!(p.key, key.to_vec());
+        assert_eq!(p.key, Paging::with_key(&key).key);
     }
 
     #[test]

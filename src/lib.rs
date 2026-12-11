@@ -503,8 +503,9 @@ fn unix_now() -> u64 {
 
 /// One page of a paged search (RFC 2696): the entries, the continuation references, the result
 /// code and the paged-results control. Page 1 pins the snapshot (the head, or the as-of
-/// control's sequence or time) into the cookie; later pages read that snapshot, and wait a little
-/// if this member has not applied it yet.
+/// control's sequence or time) into the cookie; later pages read that snapshot, from the live
+/// index while it is still the head and from history once it has moved, and wait a little if
+/// this member has not applied it yet.
 #[allow(clippy::too_many_arguments)]
 async fn paged_reply(
     dir: &Arc<Directory>,
@@ -577,12 +578,12 @@ async fn paged_reply(
     let (d, p, base, attrs) = (dir.clone(), who.clone(), s.base.clone(), s.attrs.clone());
     let (filter, seq, manage) = (filter.clone(), pin.seq, ctl.manage_dsa_it);
     let first_page = pin.after.is_empty();
-    let live_allowed = ctl.as_of.is_none();
     let (entries, refs, ended) = blocking(move || {
-        // Without an as-of control, a page whose snapshot is still the current head reads the live
-        // state, which is the same data and uses the indexes. The head is checked again after the
-        // read; if it moved, the page is read from the snapshot instead.
-        if live_allowed && d.store().head().map_err(DirError::from)? == seq {
+        // A page whose snapshot is the current head reads the live state: the same data, through
+        // the indexes. Heads only grow and a write's event and its effect commit together, so a
+        // write that the live read saw moves the head before the second read; then the page is
+        // read from the snapshot instead.
+        if d.store().head().map_err(DirError::from)? == seq {
             let live = d.search_bounded(&p, &base, scope, &filter, &attrs, None, manage, true)?;
             if d.store().head().map_err(DirError::from)? == seq {
                 return Ok(live);
@@ -1723,6 +1724,8 @@ mod ppolicy_tests {
         }
     }
 
+    type LiveHook = Box<dyn FnOnce(&MemStore) + Send>;
+
     /// A MemStore that counts the reads a paged search makes: `as_of_reads` against a snapshot
     /// (replayed when the filter has no index), `live_reads` against the current state. It can
     /// also fail `head` or answer snapshot reads as compacted.
@@ -1733,6 +1736,8 @@ mod ppolicy_tests {
         live_reads: std::sync::atomic::AtomicUsize,
         fail_head: std::sync::atomic::AtomicBool,
         compacted: std::sync::atomic::AtomicBool,
+        /// Runs once, inside the next live `candidates` read (a write landing mid-search).
+        during_live: Mutex<Option<LiveHook>>,
     }
 
     impl Probe {
@@ -1762,6 +1767,9 @@ mod ppolicy_tests {
             filter: &Filter,
         ) -> Result<Vec<Entry>, StoreError> {
             Self::bump(&self.live_reads);
+            if let Some(hook) = self.during_live.lock().unwrap().take() {
+                hook(&self.inner);
+            }
             self.inner.candidates(base, scope, filter)
         }
         fn has_children(&self, dn: &str) -> Result<bool, StoreError> {
@@ -2071,6 +2079,23 @@ mod ppolicy_tests {
         assert_eq!(as_of1 - as_of0, 0);
 
         let mut n = 0;
+        let mut before_set = d
+            .search_bounded(
+                &a,
+                SUFFIX,
+                Scope::Sub,
+                &to_filter(&s.filter),
+                &[],
+                None,
+                false,
+                false,
+            )
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|e| e.dn)
+            .collect::<Vec<_>>();
+        before_set.sort();
         let (seen, pages) = walk_all(&d, &a, &s, 500, &opts, |d| {
             n += 1;
             d.add(
@@ -2093,6 +2118,124 @@ mod ppolicy_tests {
             live2 - live1
         );
         assert_eq!(seen.len(), total, "the walk sees its snapshot only");
+        let mut seen = seen;
+        seen.sort();
+        assert_eq!(
+            seen, before_set,
+            "the walk returns exactly the pinned result"
+        );
+        assert!(as_of2 > as_of1, "pages after a write read the snapshot");
+    }
+
+    /// Append an Added event for `dn` straight into the log of `store`.
+    fn added(store: &MemStore, dn: &str) {
+        let mut log = store.log.lock().unwrap();
+        let seq = log.len() as u64 + 1;
+        let entry = Entry::new(dn)
+            .with("objectClass", &["inetOrgPerson"])
+            .with("cn", &["late"])
+            .with("sn", &["late"]);
+        log.push(DirectoryEvent {
+            seq,
+            at_ms: 0,
+            actor: ADMIN.into(),
+            dn: dn.into(),
+            kind: talaan_core::domain::event::EventKind::Added,
+            entry: Some(entry),
+            from: None,
+        });
+    }
+
+    /// A page at the head reads live (no history replay), and as-of control at the head does too.
+    #[tokio::test]
+    async fn pages_at_the_head_read_the_live_index() {
+        let probe = Arc::new(Probe::default());
+        let d = directory_over(probe.clone());
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        for uid in ["c1", "c2", "c3", "c4", "c5"] {
+            d.add(&a, person(uid)).unwrap();
+        }
+        let before = Probe::count(&probe.as_of_reads);
+        let (seen, pages) = walk_all(&d, &a, &s, 2, &opts, |_| {}).await;
+        assert!(pages > 1);
+        assert_eq!(
+            Probe::count(&probe.as_of_reads),
+            before,
+            "no writes: no replay"
+        );
+        // The same walk with an as-of control at the head: still live.
+        let head = probe.head().unwrap().to_string();
+        let (mut cookie, mut again) = (vec![], vec![]);
+        loop {
+            let (dns, next, _) = page_asof(&d, &a, &s, 2, cookie, Some(&head), &opts)
+                .await
+                .unwrap();
+            again.extend(dns);
+            cookie = next;
+            if cookie.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(again, seen);
+        assert_eq!(
+            Probe::count(&probe.as_of_reads),
+            before,
+            "as-of at the head: no replay"
+        );
+    }
+
+    /// A write that lands while a page reads live is not mixed into the page: the head moved,
+    /// so the page is read from its snapshot.
+    #[tokio::test]
+    async fn a_write_during_a_live_page_falls_back_to_the_snapshot() {
+        let probe = Arc::new(Probe::default());
+        let d = directory_over(probe.clone());
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        for uid in ["c1", "c2", "c3", "c4", "c5"] {
+            d.add(&a, person(uid)).unwrap();
+        }
+        let mut before: Vec<String> = d
+            .search_bounded(
+                &a,
+                SUFFIX,
+                Scope::Sub,
+                &to_filter(&s.filter),
+                &[],
+                None,
+                false,
+                false,
+            )
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|e| e.dn)
+            .collect();
+        before.sort();
+        let (first, cookie, _) = page(&d, &a, &s, 2, vec![], &opts).await.unwrap();
+        *probe.during_live.lock().unwrap() =
+            Some(Box::new(|s: &MemStore| added(s, "uid=late,ou=people,dc=x")));
+        let as_of0 = Probe::count(&probe.as_of_reads);
+        let (second, cookie, _) = page(&d, &a, &s, 2, cookie, &opts).await.unwrap();
+        assert!(
+            Probe::count(&probe.as_of_reads) > as_of0,
+            "the page fell back to the snapshot"
+        );
+        let mut seen: Vec<String> = first.into_iter().chain(second).collect();
+        let mut cookie = cookie;
+        loop {
+            let (dns, next, _) = page(&d, &a, &s, 2, cookie, &opts).await.unwrap();
+            seen.extend(dns);
+            cookie = next;
+            if cookie.is_empty() {
+                break;
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, before, "the pinned result, without the late write");
     }
 
     /// A failing head read is an error on page 1, not an empty successful page.
