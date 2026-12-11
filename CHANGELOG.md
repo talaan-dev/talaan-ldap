@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
 ### Added
 - `Paging::fallbacks()` counts the paged-results pages that were read from history instead of the live index: a write landed during the page, or the walk's snapshot is behind the head. Each such page also logs one debug line.
 
@@ -20,6 +22,8 @@ All notable changes to this project are documented here. The format follows
 - A paged search honours the client's sizelimit, as an unpaged one does. Its sizeLimitExceeded is reported on the last page.
 - A page that needs a snapshot this server has not applied yet waits up to 2 s for it, then returns busy (51). At most 64 pages wait at once; one background poller reads the applied seq while any page waits.
 - A paged search reads the live index for each page whose snapshot is still the current state, with or without an as-of control. A page after a write reads the pinned snapshot from history, so its cost grows with the history it has to replay.
+- Needs talaan-core 0.4.24: the search time limit and the paged entry cap apply to every paged search, and the time limit also covers reading a past snapshot (with talaan-store-redb 0.4.5 or later).
+- `Options` has a new `paging` field, so code that builds `Options` with a struct literal must set it (`Arc::new(Paging::default())` keeps a random per-process key).
 - A store error reading the directory head fails the search with an error, rather than returning an empty page.
 - History that `talaan compact` removes during a paged walk makes the next page unwillingToPerform (53), with a message to start the search again.
 - The cookie key comes from `Options::paging`. Pass a key with `Paging::with_key` (the talaan server reads it from `ldap.paging_key_file`). Without one, the key is random for the process and cookies end at restart. The key is never derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would let them guess it offline.
