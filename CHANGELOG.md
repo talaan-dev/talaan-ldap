@@ -21,6 +21,11 @@ All notable changes to this project are documented here. The format follows
 - History that `talaan compact` removes during a paged walk makes the next page unwillingToPerform (53), with a message to start the search again.
 - The cookie key comes from `Options::paging`. Pass a key with `Paging::with_key` (the talaan server reads it from `ldap.paging_key_file`). Without one, the key is random for the process and cookies end at restart. The key is never derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would let them guess it offline.
 
+## [0.5.1] - 2026-12-07
+
+### Added
+- Search filters may use the Active Directory bitwise matching rules 1.2.840.113556.1.4.803 (all bits set) and 1.2.840.113556.1.4.804 (any bit set) on 32-bit flag-word attributes (-2 and 4294967294 are the same bits, as AD stores them). For example, `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` selects entries whose userAccountControl does not have bit 2 set, including entries without the attribute; a value that is not a 32-bit integer is Undefined, so such an entry is not selected. An extensible match with no rule, such as `(cn:=x)`, is an equality match. Other extensible matches stay Undefined. Needs talaan-core 0.4.22, which also makes a NOT over an Undefined filter match nothing (RFC 4511).
+
 ## [0.5.0] - 2026-12-05
 
 ### Added

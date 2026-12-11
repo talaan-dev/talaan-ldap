@@ -119,7 +119,12 @@ pub fn to_filter(f: &LdapFilter) -> Filter {
         },
         LdapFilter::GreaterOrEqual(a, v) => Filter::GreaterOrEqual(a.clone(), v.clone()),
         LdapFilter::LessOrEqual(a, v) => Filter::LessOrEqual(a.clone(), v.clone()),
-        LdapFilter::Extensible(_) => Filter::Undefined,
+        LdapFilter::Extensible(m) => Filter::extensible(
+            m.type_.as_deref(),
+            m.matching_rule.as_deref(),
+            &m.match_value,
+            m.dn_attributes,
+        ),
     }
 }
 
@@ -1363,6 +1368,47 @@ pub fn tls_acceptor(
 mod tests {
     use super::*;
     use ldap3_proto::proto::LdapDerefAliases;
+
+    #[test]
+    fn wire_extensible_maps_ad_bit_rules_and_leaves_others_undefined() {
+        use ldap3_proto::proto::LdapMatchingRuleAssertion;
+        let m = |rule: &str, dn| {
+            LdapFilter::Extensible(LdapMatchingRuleAssertion {
+                matching_rule: Some(rule.into()),
+                type_: Some("userAccountControl".into()),
+                match_value: "2".into(),
+                dn_attributes: dn,
+            })
+        };
+        assert_eq!(
+            to_filter(&m("1.2.840.113556.1.4.803", false)),
+            Filter::Bits {
+                attr: "userAccountControl".into(),
+                mask: 2,
+                all: true
+            }
+        );
+        assert_eq!(
+            to_filter(&m("1.2.840.113556.1.4.804", false)),
+            Filter::Bits {
+                attr: "userAccountControl".into(),
+                mask: 2,
+                all: false
+            }
+        );
+        assert_eq!(
+            to_filter(&m("1.2.840.113556.1.4.803", true)),
+            Filter::Undefined
+        );
+        assert_eq!(to_filter(&m("caseExactMatch", false)), Filter::Undefined);
+        let no_rule = LdapFilter::Extensible(LdapMatchingRuleAssertion {
+            matching_rule: None,
+            type_: Some("cn".into()),
+            match_value: "x".into(),
+            dn_attributes: false,
+        });
+        assert_eq!(to_filter(&no_rule), Filter::Equal("cn".into(), "x".into()));
+    }
 
     #[test]
     fn password_modify_ber() {
