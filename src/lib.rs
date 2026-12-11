@@ -578,18 +578,19 @@ async fn paged_reply(
     let (d, p, base, attrs) = (dir.clone(), who.clone(), s.base.clone(), s.attrs.clone());
     let (filter, seq, manage) = (filter.clone(), pin.seq, ctl.manage_dsa_it);
     let first_page = pin.after.is_empty();
-    let (entries, refs, ended) = blocking(move || {
+    let (entries, refs, ended, replayed) = blocking(move || {
         // A page whose snapshot is the current head reads the live state: the same data, through
         // the indexes. Heads only grow and a write's event and its effect commit together, so a
         // write that the live read saw moves the head before the second read; then the page is
         // read from the snapshot instead.
         if d.store().head().map_err(DirError::from)? == seq {
-            let live = d.search_bounded(&p, &base, scope, &filter, &attrs, None, manage, true)?;
+            let (e, r, t) =
+                d.search_bounded(&p, &base, scope, &filter, &attrs, None, manage, true)?;
             if d.store().head().map_err(DirError::from)? == seq {
-                return Ok(live);
+                return Ok((e, r, t, false));
             }
         }
-        d.search_bounded(
+        let (e, r, t) = d.search_bounded(
             &p,
             &base,
             scope,
@@ -598,10 +599,14 @@ async fn paged_reply(
             Some(AsOf::Seq(seq)),
             manage,
             true,
-        )
+        )?;
+        Ok((e, r, t, true))
     })
     .await
     .map_err(|e| paged_error(&e))?;
+    if replayed {
+        opts.paging.count_fallback(seq);
+    }
     // Continuation references are read from current state (core has no as-of for them), so they
     // are returned on the first page only and not repeated on every page.
     let refs = if first_page { refs } else { vec![] };
@@ -2184,10 +2189,14 @@ mod ppolicy_tests {
             before,
             "as-of at the head: no replay"
         );
+        assert_eq!(opts.paging.fallbacks(), 0, "live pages are not fallbacks");
     }
 
     /// A write that lands while a page reads live is not mixed into the page: the head moved,
-    /// so the page is read from its snapshot.
+    /// so the page is read from its snapshot. The hook runs on the first `candidates` call, which
+    /// in talaan-core is the referral scan at the start of `search_bounded`, before the main
+    /// candidates read. That read then sees the write, and the head check after it sends the page
+    /// to the snapshot.
     #[tokio::test]
     async fn a_write_during_a_live_page_falls_back_to_the_snapshot() {
         let probe = Arc::new(Probe::default());
@@ -2218,11 +2227,16 @@ mod ppolicy_tests {
         let (first, cookie, _) = page(&d, &a, &s, 2, vec![], &opts).await.unwrap();
         *probe.during_live.lock().unwrap() =
             Some(Box::new(|s: &MemStore| added(s, "uid=late,ou=people,dc=x")));
-        let as_of0 = Probe::count(&probe.as_of_reads);
+        let (as_of0, fb0) = (Probe::count(&probe.as_of_reads), opts.paging.fallbacks());
         let (second, cookie, _) = page(&d, &a, &s, 2, cookie, &opts).await.unwrap();
         assert!(
             Probe::count(&probe.as_of_reads) > as_of0,
             "the page fell back to the snapshot"
+        );
+        assert_eq!(
+            opts.paging.fallbacks(),
+            fb0 + 1,
+            "one fallback for that page"
         );
         let mut seen: Vec<String> = first.into_iter().chain(second).collect();
         let mut cookie = cookie;
@@ -2236,6 +2250,106 @@ mod ppolicy_tests {
         }
         seen.sort();
         assert_eq!(seen, before, "the pinned result, without the late write");
+    }
+
+    /// A delete and a modify between pages, on the replay path: the walk returns exactly the
+    /// page-1 snapshot. The deleted entry is still there, and the modified entry has its old value.
+    #[tokio::test]
+    async fn deletes_and_modifies_between_pages_replay_the_snapshot() {
+        let d = directory();
+        let a = Principal::Admin(ADMIN.into());
+        let s = all_people_search();
+        let opts = Options::default();
+        for uid in ["c1", "c2", "c3", "c4"] {
+            d.add(&a, person(uid)).unwrap();
+        }
+        let key = |e: &Entry| {
+            (
+                e.dn.clone(),
+                e.get("sn").map(<[String]>::to_vec),
+                e.get("cn").map(<[String]>::to_vec),
+            )
+        };
+        let mut expected: Vec<_> = d
+            .search_bounded(
+                &a,
+                SUFFIX,
+                Scope::Sub,
+                &to_filter(&s.filter),
+                &[],
+                None,
+                false,
+                false,
+            )
+            .unwrap()
+            .0
+            .iter()
+            .map(key)
+            .collect();
+        expected.sort();
+        async fn page_entries(
+            d: &Arc<Directory>,
+            a: &Principal,
+            s: &LdapSearchRequest,
+            cookie: Vec<u8>,
+            opts: &Options,
+        ) -> (Vec<Entry>, Vec<u8>) {
+            let ctl = search_controls(&[LdapControl::SimplePagedResults { size: 2, cookie }])
+                .ok()
+                .unwrap();
+            let (size, cookie) = ctl.paged.clone().unwrap();
+            let (entries, _, _, ctrl) = paged_reply(
+                d,
+                a,
+                s,
+                &to_filter(&s.filter),
+                Scope::Sub,
+                &ctl,
+                size,
+                &cookie,
+                opts,
+            )
+            .await
+            .unwrap();
+            let LdapControl::SimplePagedResults { cookie, .. } = ctrl else {
+                panic!("a page always carries the paged control");
+            };
+            (entries, cookie)
+        }
+        let (first, mut cookie) = page_entries(&d, &a, &s, vec![], &opts).await;
+        let mut walked: Vec<_> = first.iter().map(key).collect();
+        // Between pages: delete c1 (before the offset) and change c2's sn (after it).
+        let c1 = "uid=c1,ou=people,dc=x";
+        let c2 = "uid=c2,ou=people,dc=x";
+        d.delete(&a, c1).unwrap();
+        d.modify(
+            &a,
+            c2,
+            &[Modification::Replace("sn".into(), vec!["changed".into()])],
+        )
+        .unwrap();
+        let fb0 = opts.paging.fallbacks();
+        while !cookie.is_empty() {
+            let (entries, next) = page_entries(&d, &a, &s, cookie, &opts).await;
+            walked.extend(entries.iter().map(key));
+            cookie = next;
+        }
+        assert!(
+            opts.paging.fallbacks() > fb0,
+            "the later pages replayed the snapshot"
+        );
+        walked.sort();
+        assert_eq!(walked, expected, "exactly the page-1 snapshot");
+        assert!(
+            walked.iter().any(|(dn, _, _)| dn == c1),
+            "the deleted entry is still returned"
+        );
+        assert!(
+            walked
+                .iter()
+                .any(|(dn, sn, _)| { dn == c2 && sn.as_deref() == Some(&["c2".to_string()][..]) }),
+            "the modified entry has its old value"
+        );
     }
 
     /// A failing head read is an error on page 1, not an empty successful page.
@@ -2281,7 +2395,7 @@ mod ppolicy_tests {
     }
 
     #[tokio::test]
-    async fn paged_as_of_mismatch_and_size_are_refused() {
+    async fn paged_as_of_mismatch_is_refused() {
         let d = directory();
         let a = Principal::Admin(ADMIN.into());
         let s = all_people_search();

@@ -15,7 +15,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -48,6 +48,7 @@ pub struct Paging {
     waiters: AtomicUsize,
     polling: AtomicBool,
     head: watch::Sender<u64>,
+    fallbacks: AtomicU64,
 }
 
 impl std::fmt::Debug for Paging {
@@ -70,7 +71,20 @@ impl Paging {
             waiters: AtomicUsize::new(0),
             polling: AtomicBool::new(false),
             head: watch::channel(0).0,
+            fallbacks: AtomicU64::new(0),
         }
+    }
+
+    /// Pages read from history instead of the live index: the head had moved, or the walk's
+    /// snapshot is behind it. Counted since this member started.
+    pub fn fallbacks(&self) -> u64 {
+        self.fallbacks.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Count one page read from history at `seq`.
+    pub(crate) fn count_fallback(&self, seq: u64) {
+        self.fallbacks.fetch_add(1, AtomicOrdering::Relaxed);
+        tracing::debug!(seq, "paged page read from its snapshot in history");
     }
 
     /// A random 32-byte key for this process. Cookies die when the process restarts.
@@ -448,24 +462,34 @@ mod tests {
 
     #[tokio::test]
     async fn read_cost_does_not_grow_with_the_number_of_waiters() {
-        let p = Arc::new(Paging::with_key(&[7; 32]));
-        let reads = Arc::new(AtomicUsize::new(0));
-        let mk = |reads: Arc<AtomicUsize>| {
-            let p = p.clone();
-            async move {
-                p.caught_up(5, move || {
-                    reads.fetch_add(1, AtomicOrdering::SeqCst);
-                    0
-                })
-                .await
-            }
-        };
-        // Ten waiters for about 500 ms: one poller, so roughly one read per 10 ms, not ten.
-        let futs = (0..10).map(|_| mk(reads.clone()));
-        let results =
-            tokio::time::timeout(Duration::from_millis(500), futures::future::join_all(futs)).await;
-        assert!(results.is_err(), "the lag wait runs its full course");
-        let n = reads.load(AtomicOrdering::SeqCst);
-        assert!(n <= 80, "{n} reads for 10 waiters over 500 ms");
+        // Poller reads while `waiters` pages wait; the wait is cut at 500 ms (LAG_WAIT is 2 s).
+        async fn reads_with(waiters: usize) -> usize {
+            let p = Arc::new(Paging::with_key(&[7; 32]));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let futs = (0..waiters).map(|_| {
+                let (p, reads) = (p.clone(), reads.clone());
+                async move {
+                    p.caught_up(5, move || {
+                        reads.fetch_add(1, AtomicOrdering::SeqCst);
+                        0
+                    })
+                    .await
+                }
+            });
+            let results =
+                tokio::time::timeout(Duration::from_millis(500), futures::future::join_all(futs))
+                    .await;
+            assert!(results.is_err(), "the lag wait runs its full course");
+            reads.load(AtomicOrdering::SeqCst)
+        }
+        // One poller serves every waiter, so ten waiters cost about what one does. Both counts
+        // move together under load (a loaded machine polls less for both), so compare them.
+        let one = reads_with(1).await;
+        let ten = reads_with(10).await;
+        assert!(one > 0, "the poller reads while a page waits");
+        assert!(
+            ten <= 2 * one + 5,
+            "{ten} reads for 10 waiters, {one} for 1"
+        );
     }
 }

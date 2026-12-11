@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `Paging::fallbacks()` counts the paged-results pages that were read from history instead of the live index: a write landed during the page, or the walk's snapshot is behind the head. Each such page also logs one debug line.
+
 ### Changed
 - Paged results (RFC 2696) read one snapshot for the whole search. Page 1 pins the directory position into the cookie, and later pages read that position, so writes made between pages no longer cause skipped or repeated entries.
 - Paged-results cookies are authenticated (HMAC-SHA256) and bound to the request and the bound principal. A cookie from an older version (the decimal offset) is refused with unwillingToPerform (53): the client must start the search again. A rolling upgrade across cluster members restarts any paged search that spans old and new members.
