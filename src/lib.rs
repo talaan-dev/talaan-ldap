@@ -1292,12 +1292,14 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(req) => req,
             Err(_) => {
                 // A frame that cannot be decoded exactly: say why (RFC 4511 4.4.1), then close.
-                let _ = framed
-                    .send(DisconnectionNotice::gen_response(
-                        LdapResultCode::ProtocolError,
-                        "malformed request",
-                    ))
-                    .await;
+                // Bounded: a peer that never reads must not hold the task.
+                let notice = DisconnectionNotice::gen_response(
+                    LdapResultCode::ProtocolError,
+                    "malformed request",
+                );
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), framed.send(notice))
+                        .await;
                 return End::Closed;
             }
         };
@@ -2925,6 +2927,11 @@ mod ppolicy_tests {
         extra.extend(tlv(0x04, b"extra"));
         let extra = search_frame(&tlv(0x30, &extra));
         assert!(decodes_not(&extra), "extra element after the controlValue");
+        // ldap3 also refuses that frame, so check the hand reader on its own.
+        assert!(
+            raw_paged_sizes(&extra).is_none(),
+            "hand reader: extra element"
+        );
         // c) a truncated child after a valid -1 control inside the [0] wrapper.
         let trunc = [
             paged_control(&paged_value(&[0xff]), false),
