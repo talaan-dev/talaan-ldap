@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 - A paged-results control whose pageSize is a negative BER INTEGER (for example `FF`, `FE` or a multi-byte negative value) is a protocolError (2), as documented for negative sizes. Such a size was read as an unsigned value (255, 254, ...) and served a page.
+- Requests with more than one paged-results control are refused (protocolError). A paged-results control whose size cannot be read exactly closes the connection.
 
 ## [0.6.0] - 2026-12-12
 

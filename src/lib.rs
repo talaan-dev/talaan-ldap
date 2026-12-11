@@ -278,6 +278,12 @@ fn search_controls(ctrl: &[LdapControl]) -> Result<SearchControls, LdapResult> {
                         "pageSize must not be negative",
                     )
                 })?;
+                if c.paged.is_some() {
+                    return Err(result(
+                        LdapResultCode::ProtocolError,
+                        "only one paged-results control per request",
+                    ));
+                }
                 c.paged = Some((size, cookie.clone()));
             }
             LdapControl::Unknown {
@@ -304,15 +310,11 @@ fn ber_len(b: &[u8]) -> Option<(usize, usize)> {
         return Some((first as usize, 1));
     }
     let n = (first & 0x7f) as usize;
-    if n == 0 || n > 4 || b.len() < 1 + n {
+    if n == 0 || n > 8 {
         return None;
     }
-    Some((
-        b[1..=n]
-            .iter()
-            .fold(0usize, |acc, x| (acc << 8) | *x as usize),
-        1 + n,
-    ))
+    let len = b.get(1..=n)?.iter().fold(0u64, |acc, x| (acc << 8) | *x as u64);
+    Some((usize::try_from(len).ok()?, 1 + n))
 }
 
 fn ber_put_len(out: &mut Vec<u8>, len: usize) {
@@ -333,8 +335,18 @@ fn ber_put_len(out: &mut Vec<u8>, len: usize) {
 /// The paged-results control OID (RFC 2696) as it is sent: the ASCII text inside an OCTET STRING.
 const PAGED_CONTROL_OID: &[u8] = b"1.2.840.113556.1.4.319";
 
+/// A frame the server cannot read exactly as ldap3 would: the request is refused and the
+/// connection closed. Never served with ldap3's unsigned value.
+fn malformed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "malformed paged-results control",
+    )
+}
+
 /// The connection codec. ldap3_proto reads the paged-results size as zero-padded unsigned bytes,
-/// so 0xFF arrives as 255; `raw_paged_sizes` re-reads it from the frame as a signed INTEGER.
+/// so 0xFF arrives as 255. Each frame's paged controls are re-read from the bytes as signed
+/// INTEGERs, and the frame is refused unless that reading matches ldap3's control for control.
 #[derive(Default)]
 struct Codec(LdapCodec);
 
@@ -343,21 +355,27 @@ impl Decoder for Codec {
     type Error = std::io::Error;
 
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<LdapMsg>, Self::Error> {
-        // shortcut: copies the read buffer on each decode call to keep the frame; LDAP requests are
-        // small and LdapCodec caps the buffer, so this is cheap. Upgrade if large requests appear.
-        let before = buf.clone();
-        let Some(mut msg) = self.0.decode(buf)? else {
+        let Some(n) = frame_len(buf)? else {
             return Ok(None);
         };
-        let frame = &before[..before.len() - buf.len()];
-        if let Some(sizes) = raw_paged_sizes(frame) {
-            let mut sizes = sizes.into_iter();
-            for c in msg.ctrl.iter_mut() {
-                if let LdapControl::SimplePagedResults { size, .. } = c
-                    && let Some(s) = sizes.next()
-                {
-                    *size = s;
-                }
+        // Split without copying: the frame is decoded from its own bytes.
+        let mut frame = buf.split_to(n);
+        let sizes = raw_paged_sizes(&frame).ok_or_else(malformed)?;
+        let Some(mut msg) = self.0.decode(&mut frame)?.filter(|_| frame.is_empty()) else {
+            return Err(malformed());
+        };
+        let paged = msg
+            .ctrl
+            .iter()
+            .filter(|c| matches!(c, LdapControl::SimplePagedResults { .. }))
+            .count();
+        if paged != sizes.len() {
+            return Err(malformed());
+        }
+        let mut sizes = sizes.into_iter();
+        for c in msg.ctrl.iter_mut() {
+            if let LdapControl::SimplePagedResults { size, .. } = c {
+                *size = sizes.next().ok_or_else(malformed)?;
             }
         }
         Ok(Some(msg))
@@ -370,6 +388,37 @@ impl Encoder<LdapMsg> for Codec {
     fn encode(&mut self, item: LdapMsg, dst: &mut BytesMut) -> Result<(), Self::Error> {
         self.0.encode(item, dst)
     }
+}
+
+/// Length of the LDAPMessage at the start of `buf`; None while it is incomplete. A header this
+/// reader does not accept is an error, so the connection closes instead of waiting.
+fn frame_len(buf: &[u8]) -> Result<Option<usize>, std::io::Error> {
+    match buf.first() {
+        None => return Ok(None),
+        Some(0x30) => {}
+        Some(_) => return Err(malformed()),
+    }
+    let Some(&first) = buf.get(1) else {
+        return Ok(None);
+    };
+    let (len, hdr) = if first < 0x80 {
+        (first as usize, 2)
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 8 {
+            return Err(malformed());
+        }
+        let Some(bytes) = buf.get(2..2 + n) else {
+            return Ok(None);
+        };
+        let len = bytes.iter().fold(0u64, |acc, x| (acc << 8) | *x as u64);
+        (usize::try_from(len).map_err(|_| malformed())?, 2 + n)
+    };
+    let total = hdr.checked_add(len).ok_or_else(malformed)?;
+    if total > ldap3_proto::DEFAULT_MAX_BER_SIZE {
+        return Err(malformed());
+    }
+    Ok((buf.len() >= total).then_some(total))
 }
 
 /// One definite-length BER element at the start of `b`: (tag, contents, rest).
@@ -390,35 +439,51 @@ fn ber_signed(b: &[u8]) -> Option<i64> {
     Some(i64::from_be_bytes(raw))
 }
 
-/// The pageSize of each paged-results control in the request `frame`, in order (`None` if the
-/// frame does not have the LDAPMessage shape).
+/// The pageSize of each paged-results control in the request `frame` (exactly one LDAPMessage),
+/// in order. None if the frame is not read exactly: a short or trailing control, a wrong tag, or
+/// an unreadable size.
 fn raw_paged_sizes(frame: &[u8]) -> Option<Vec<i64>> {
-    let (tag, msg, _) = ber_tlv(frame)?;
-    if tag != 0x30 {
+    let (tag, msg, end) = ber_tlv(frame)?;
+    if tag != 0x30 || !end.is_empty() {
         return None;
     }
-    let (_, _, rest) = ber_tlv(msg)?; // messageID
+    let (tag, _, rest) = ber_tlv(msg)?; // messageID
+    if tag != 0x02 {
+        return None;
+    }
     let (_, _, rest) = ber_tlv(rest)?; // protocolOp
     let mut sizes = Vec::new();
     if rest.is_empty() {
         return Some(sizes);
     }
-    let (tag, mut controls, _) = ber_tlv(rest)?;
-    if tag != 0xa0 {
+    let (tag, mut controls, end) = ber_tlv(rest)?;
+    if tag != 0xa0 || !end.is_empty() {
         return None;
     }
     while !controls.is_empty() {
-        let (_, control, next) = ber_tlv(controls)?;
+        let (tag, control, next) = ber_tlv(controls)?;
+        if tag != 0x30 {
+            return None;
+        }
         controls = next;
-        let (_, oid, mut fields) = ber_tlv(control)?;
+        let (tag, oid, mut fields) = ber_tlv(control)?;
+        if tag != 0x04 {
+            return None;
+        }
         if oid != PAGED_CONTROL_OID {
             continue;
         }
         if fields.first() == Some(&0x01) {
             fields = ber_tlv(fields)?.2; // criticality
         }
-        let (_, value, _) = ber_tlv(fields)?; // controlValue OCTET STRING
-        let (_, seq, _) = ber_tlv(value)?; // SEQUENCE { size, cookie }
+        let (tag, value, _) = ber_tlv(fields)?; // controlValue OCTET STRING
+        if tag != 0x04 {
+            return None;
+        }
+        let (tag, seq, _) = ber_tlv(value)?; // SEQUENCE { size, cookie }
+        if tag != 0x30 {
+            return None;
+        }
         let (tag, int, _) = ber_tlv(seq)?;
         if tag != 0x02 {
             return None;
@@ -2708,15 +2773,30 @@ mod ppolicy_tests {
         assert_eq!(res.code, LdapResultCode::ProtocolError);
     }
 
-    /// The paged control as a client sends it on the wire, decoded by the connection codec.
-    #[tokio::test]
-    async fn paged_size_bytes_on_the_wire_are_signed() {
-        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-            let mut v = vec![tag];
-            ber_put_len(&mut v, body.len());
-            v.extend(body);
-            v
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        ber_put_len(&mut v, body.len());
+        v.extend(body);
+        v
+    }
+
+    /// A paged control's controlValue: SEQUENCE { size INTEGER (raw bytes), cookie "" }.
+    fn paged_value(size: &[u8]) -> Vec<u8> {
+        tlv(0x30, &[tlv(0x02, size), tlv(0x04, &[])].concat())
+    }
+
+    /// A paged control element, optionally with criticality TRUE.
+    fn paged_control(value: &[u8], critical: bool) -> Vec<u8> {
+        let mut fields = tlv(0x04, PAGED_CONTROL_OID);
+        if critical {
+            fields.extend(tlv(0x01, &[0xff]));
         }
+        fields.extend(tlv(0x04, value));
+        tlv(0x30, &fields)
+    }
+
+    /// msgid, SearchRequest over the whole subtree, and the [0] controls (none if `ctrl` is empty).
+    fn search_body(ctrl: &[u8]) -> Vec<u8> {
         let mut search = tlv(0x04, SUFFIX.as_bytes());
         search.extend(tlv(0x0a, &[2])); // scope: wholeSubtree
         search.extend(tlv(0x0a, &[0])); // derefAliases: never
@@ -2725,57 +2805,117 @@ mod ppolicy_tests {
         search.extend(tlv(0x01, &[0])); // typesOnly
         search.extend(tlv(0x87, b"objectClass")); // filter: present
         search.extend(tlv(0x30, &[])); // attributes
-        let frame = |value: &[u8]| {
-            let control = tlv(
-                0x30,
-                &[tlv(0x04, PAGED_CONTROL_OID), tlv(0x04, value)].concat(),
-            );
-            tlv(
-                0x30,
-                &[tlv(0x02, &[9]), tlv(0x63, &search), tlv(0xa0, &control)].concat(),
-            )
-        };
-        let d = directory();
-        let mut a = Principal::Admin(ADMIN.into());
-        let cases: [(&[u8], LdapResultCode); 4] = [
-            (
-                &[0x30, 0x05, 0x02, 0x01, 0xff, 0x04, 0x00],
-                LdapResultCode::ProtocolError,
-            ), // -1
-            (
-                &[0x30, 0x05, 0x02, 0x01, 0xfe, 0x04, 0x00],
-                LdapResultCode::ProtocolError,
-            ), // -2
-            (
-                &[0x30, 0x06, 0x02, 0x02, 0xff, 0x00, 0x04, 0x00],
-                LdapResultCode::ProtocolError,
-            ), // -256
-            (
-                &[0x30, 0x06, 0x02, 0x02, 0x00, 0xff, 0x04, 0x00],
-                LdapResultCode::Success,
-            ), // 255
-        ];
-        for (value, want) in cases {
-            let mut buf = BytesMut::from(&frame(value)[..]);
-            let req = Codec::default().decode(&mut buf).unwrap().unwrap();
-            assert!(buf.is_empty());
-            let (_, mut out, _) = process(
-                &d,
-                &mut a,
-                Client::default(),
-                Transport::Plain,
-                &Options::default(),
-                None,
-                req,
-            )
-            .await;
-            let done = out.pop().unwrap();
-            let LdapOp::SearchResultDone(res) = done.op else {
-                panic!("expected SearchResultDone");
-            };
-            assert_eq!(res.code, want, "pageSize bytes {value:02x?}");
-            assert_eq!(out.is_empty(), want != LdapResultCode::Success);
+        let mut body = tlv(0x02, &[9]);
+        body.extend(tlv(0x63, &search));
+        if !ctrl.is_empty() {
+            body.extend(tlv(0xa0, ctrl));
         }
+        body
+    }
+
+    fn search_frame(ctrl: &[u8]) -> Vec<u8> {
+        tlv(0x30, &search_body(ctrl))
+    }
+
+    /// Decode one frame through the connection codec, then run it. None if the codec refuses it.
+    async fn serve(wire: &[u8]) -> Option<LdapResultCode> {
+        let mut buf = BytesMut::from(wire);
+        let req = Codec::default().decode(&mut buf).ok()??;
+        assert!(buf.is_empty());
+        let mut a = Principal::Admin(ADMIN.into());
+        let (_, mut out, _) = process(
+            &directory(),
+            &mut a,
+            Client::default(),
+            Transport::Plain,
+            &Options::default(),
+            None,
+            req,
+        )
+        .await;
+        let LdapOp::SearchResultDone(res) = out.pop()?.op else {
+            panic!("expected SearchResultDone");
+        };
+        Some(res.code)
+    }
+
+    /// The paged control as a client sends it on the wire, decoded by the connection codec.
+    #[tokio::test]
+    async fn paged_size_bytes_on_the_wire_are_signed() {
+        for (size, want) in [
+            (&[0xff][..], LdapResultCode::ProtocolError),       // -1
+            (&[0xfe][..], LdapResultCode::ProtocolError),       // -2
+            (&[0xff, 0x00][..], LdapResultCode::ProtocolError), // -256
+            (&[0x00, 0xff][..], LdapResultCode::Success),       // 255
+        ] {
+            let wire = search_frame(&paged_control(&paged_value(size), false));
+            assert_eq!(serve(&wire).await, Some(want), "pageSize bytes {size:02x?}");
+        }
+        // paged_value(&[0xff]) is the report's exact controlValue: 30 05 02 01 FF 04 00.
+        assert_eq!(paged_value(&[0xff]), [0x30, 0x05, 0x02, 0x01, 0xff, 0x04, 0x00]);
+    }
+
+    /// Controls the codec cannot read exactly are refused: never served with a wrong size.
+    #[tokio::test]
+    async fn paged_controls_that_cannot_be_read_are_refused() {
+        let refused = |r: Option<LdapResultCode>| matches!(r, None | Some(LdapResultCode::ProtocolError));
+        // a) two paged controls, the first with an empty INTEGER, the last FF.
+        let two = [
+            paged_control(&paged_value(&[]), false),
+            paged_control(&paged_value(&[0xff]), false),
+        ]
+        .concat();
+        assert!(refused(serve(&search_frame(&two)).await), "empty INTEGER then FF");
+        // b) long-form outer length (30 85 00 00 00 00 LL) around a -1 page size.
+        let body = search_body(&paged_control(&paged_value(&[0xff]), false));
+        let mut long = vec![0x30, 0x85, 0, 0, 0, 0, body.len() as u8];
+        long.extend(&body);
+        assert!(refused(serve(&long).await), "long-form length");
+        // c) a truncated child after a valid -1 control inside the [0] wrapper.
+        let trunc = [paged_control(&paged_value(&[0xff]), false), vec![0x30, 0x05, 0x04]].concat();
+        assert!(refused(serve(&search_frame(&trunc)).await), "truncated trailing control");
+        // Indefinite length (0x80) is refused too.
+        assert!(refused(serve(&[0x30, 0x80, 0, 0]).await), "indefinite length");
+    }
+
+    #[tokio::test]
+    async fn two_paged_controls_are_a_protocol_error() {
+        let two = [
+            paged_control(&paged_value(&[0x02]), false),
+            paged_control(&paged_value(&[0x02]), false),
+        ]
+        .concat();
+        assert_eq!(
+            serve(&search_frame(&two)).await,
+            Some(LdapResultCode::ProtocolError)
+        );
+    }
+
+    #[tokio::test]
+    async fn criticality_does_not_change_the_size() {
+        let wire = search_frame(&paged_control(&paged_value(&[0xff]), true));
+        assert_eq!(serve(&wire).await, Some(LdapResultCode::ProtocolError));
+    }
+
+    #[tokio::test]
+    async fn a_search_without_controls_is_unchanged() {
+        assert_eq!(serve(&search_frame(&[])).await, Some(LdapResultCode::Success));
+    }
+
+    #[tokio::test]
+    async fn two_frames_in_one_buffer_decode_in_order() {
+        let mut buf = BytesMut::new();
+        buf.extend(search_frame(&paged_control(&paged_value(&[0xff]), false)));
+        buf.extend(search_frame(&[]));
+        let mut codec = Codec::default();
+        let first = codec.decode(&mut buf).unwrap().unwrap();
+        assert!(matches!(
+            first.ctrl.as_slice(),
+            [LdapControl::SimplePagedResults { size: -1, .. }]
+        ));
+        let second = codec.decode(&mut buf).unwrap().unwrap();
+        assert!(second.ctrl.is_empty());
+        assert!(codec.decode(&mut buf).unwrap().is_none());
     }
 
     #[tokio::test]
