@@ -313,7 +313,10 @@ fn ber_len(b: &[u8]) -> Option<(usize, usize)> {
     if n == 0 || n > 8 {
         return None;
     }
-    let len = b.get(1..=n)?.iter().fold(0u64, |acc, x| (acc << 8) | *x as u64);
+    let len = b
+        .get(1..=n)?
+        .iter()
+        .fold(0u64, |acc, x| (acc << 8) | *x as u64);
     Some((usize::try_from(len).ok()?, 1 + n))
 }
 
@@ -470,22 +473,34 @@ fn raw_paged_sizes(frame: &[u8]) -> Option<Vec<i64>> {
         if tag != 0x04 {
             return None;
         }
-        if oid != PAGED_CONTROL_OID {
-            continue;
-        }
         if fields.first() == Some(&0x01) {
             fields = ber_tlv(fields)?.2; // criticality
         }
-        let (tag, value, _) = ber_tlv(fields)?; // controlValue OCTET STRING
-        if tag != 0x04 {
+        // Optional controlValue OCTET STRING, and nothing after it.
+        let value = match fields.first() {
+            None => None,
+            Some(_) => {
+                let (tag, v, rest) = ber_tlv(fields)?;
+                if tag != 0x04 || !rest.is_empty() {
+                    return None;
+                }
+                Some(v)
+            }
+        };
+        if oid != PAGED_CONTROL_OID {
+            continue;
+        }
+        // controlValue: SEQUENCE { size INTEGER, cookie OCTET STRING }, nothing extra.
+        let (tag, seq, rest) = ber_tlv(value?)?;
+        if tag != 0x30 || !rest.is_empty() {
             return None;
         }
-        let (tag, seq, _) = ber_tlv(value)?; // SEQUENCE { size, cookie }
-        if tag != 0x30 {
-            return None;
-        }
-        let (tag, int, _) = ber_tlv(seq)?;
+        let (tag, int, rest) = ber_tlv(seq)?;
         if tag != 0x02 {
+            return None;
+        }
+        let (tag, _cookie, rest) = ber_tlv(rest)?;
+        if tag != 0x04 || !rest.is_empty() {
             return None;
         }
         sizes.push(ber_signed(int)?);
@@ -1272,7 +1287,20 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> End<S> {
     let mut framed = Framed::new(stream, Codec::default());
     let mut who = Principal::Anonymous;
-    while let Some(Ok(req)) = framed.next().await {
+    while let Some(item) = framed.next().await {
+        let req = match item {
+            Ok(req) => req,
+            Err(_) => {
+                // A frame that cannot be decoded exactly: say why (RFC 4511 4.4.1), then close.
+                let _ = framed
+                    .send(DisconnectionNotice::gen_response(
+                        LdapResultCode::ProtocolError,
+                        "malformed request",
+                    ))
+                    .await;
+                return End::Closed;
+            }
+        };
         let start = Instant::now();
         let (op, responses, after) =
             process(&dir, &mut who, c, t, &opts, cert.as_deref(), req).await;
@@ -2817,6 +2845,11 @@ mod ppolicy_tests {
         tlv(0x30, &search_body(ctrl))
     }
 
+    /// True if the connection codec refuses `wire`.
+    fn decodes_not(wire: &[u8]) -> bool {
+        Codec::default().decode(&mut BytesMut::from(wire)).is_err()
+    }
+
     /// Decode one frame through the connection codec, then run it. None if the codec refuses it.
     async fn serve(wire: &[u8]) -> Option<LdapResultCode> {
         let mut buf = BytesMut::from(wire);
@@ -2852,30 +2885,61 @@ mod ppolicy_tests {
             assert_eq!(serve(&wire).await, Some(want), "pageSize bytes {size:02x?}");
         }
         // paged_value(&[0xff]) is the report's exact controlValue: 30 05 02 01 FF 04 00.
-        assert_eq!(paged_value(&[0xff]), [0x30, 0x05, 0x02, 0x01, 0xff, 0x04, 0x00]);
+        assert_eq!(
+            paged_value(&[0xff]),
+            [0x30, 0x05, 0x02, 0x01, 0xff, 0x04, 0x00]
+        );
     }
 
     /// Controls the codec cannot read exactly are refused: never served with a wrong size.
     #[tokio::test]
     async fn paged_controls_that_cannot_be_read_are_refused() {
-        let refused = |r: Option<LdapResultCode>| matches!(r, None | Some(LdapResultCode::ProtocolError));
+        let refused =
+            |r: Option<LdapResultCode>| matches!(r, None | Some(LdapResultCode::ProtocolError));
         // a) two paged controls, the first with an empty INTEGER, the last FF.
         let two = [
             paged_control(&paged_value(&[]), false),
             paged_control(&paged_value(&[0xff]), false),
         ]
         .concat();
-        assert!(refused(serve(&search_frame(&two)).await), "empty INTEGER then FF");
-        // b) long-form outer length (30 85 00 00 00 00 LL) around a -1 page size.
+        assert!(
+            refused(serve(&search_frame(&two)).await),
+            "empty INTEGER then FF"
+        );
+        // b) long-form outer length (30 85 00 00 00 00 LL) around a -1 page size: a valid frame.
         let body = search_body(&paged_control(&paged_value(&[0xff]), false));
         let mut long = vec![0x30, 0x85, 0, 0, 0, 0, body.len() as u8];
         long.extend(&body);
-        assert!(refused(serve(&long).await), "long-form length");
+        assert_eq!(
+            serve(&long).await,
+            Some(LdapResultCode::ProtocolError),
+            "long-form length"
+        );
+        // A 9-byte long-form length is not read: the frame does not decode.
+        let mut nine = vec![0x30, 0x89, 0, 0, 0, 0, 0, 0, 0, 0, body.len() as u8];
+        nine.extend(&body);
+        assert!(decodes_not(&nine), "9-byte long-form length");
+        // A paged control with an extra trailing element does not decode.
+        let mut extra = tlv(0x04, PAGED_CONTROL_OID);
+        extra.extend(tlv(0x04, &paged_value(&[0x02])));
+        extra.extend(tlv(0x04, b"extra"));
+        let extra = search_frame(&tlv(0x30, &extra));
+        assert!(decodes_not(&extra), "extra element after the controlValue");
         // c) a truncated child after a valid -1 control inside the [0] wrapper.
-        let trunc = [paged_control(&paged_value(&[0xff]), false), vec![0x30, 0x05, 0x04]].concat();
-        assert!(refused(serve(&search_frame(&trunc)).await), "truncated trailing control");
+        let trunc = [
+            paged_control(&paged_value(&[0xff]), false),
+            vec![0x30, 0x05, 0x04],
+        ]
+        .concat();
+        assert!(
+            refused(serve(&search_frame(&trunc)).await),
+            "truncated trailing control"
+        );
         // Indefinite length (0x80) is refused too.
-        assert!(refused(serve(&[0x30, 0x80, 0, 0]).await), "indefinite length");
+        assert!(
+            refused(serve(&[0x30, 0x80, 0, 0]).await),
+            "indefinite length"
+        );
     }
 
     #[tokio::test]
@@ -2899,7 +2963,10 @@ mod ppolicy_tests {
 
     #[tokio::test]
     async fn a_search_without_controls_is_unchanged() {
-        assert_eq!(serve(&search_frame(&[])).await, Some(LdapResultCode::Success));
+        assert_eq!(
+            serve(&search_frame(&[])).await,
+            Some(LdapResultCode::Success)
+        );
     }
 
     #[tokio::test]
