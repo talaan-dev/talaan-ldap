@@ -6,9 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A critical request control that the operation does not read is refused with unavailableCriticalExtension (12). This applies to operations that send a response; abandon and unbind have none. ManageDsaIT and the password policy control are accepted on every operation. Non-critical controls are still ignored.
+- Refused requests are counted under op="refused" in the LDAP operation metrics.
+
 ### Fixed
-- A critical request control that the operation does not read is refused with unavailableCriticalExtension (12), on every operation: bind, search, add, modify, delete, modDN, compare and extended. Non-critical controls are still ignored.
-- A search's sizeLimit or timeLimit that is negative is a protocolError (2). Both are read as signed INTEGERs.
+- A negative search sizeLimit or timeLimit was read as a large positive value. It is now a protocolError (2). A sizeLimit or timeLimit that is empty, or outside the 32-bit range, closes the connection after a Notice of Disconnection (protocolError).
+- A bind that fails (refused, throttled, or TLS required) leaves the connection anonymous.
 
 ## [0.6.1] - 2026-12-12
 
