@@ -246,8 +246,40 @@ struct SearchControls {
     manage_dsa_it: bool,
 }
 
+/// Controls accepted on every operation when critical: ManageDsaIT (RFC 3296) applies to update
+/// operations too, and clients send the password policy control on modify and add. On an
+/// operation that does not use them, they change nothing.
+const ANY_OPERATION_CONTROLS: &[&str] = &[MANAGE_DSA_IT_OID, PPOLICY_OID];
+/// The controls each operation reads, by OID, besides `ANY_OPERATION_CONTROLS`. Paged results
+/// are read by search only: the codec turns a paged control sent with any other operation into
+/// `Unknown`, so it is refused when critical.
+const SEARCH_CONTROLS: &[&str] = &[PAGED_OID, AS_OF_CONTROL_OID];
+
+/// A critical control the operation does not read is refused (RFC 4511 §4.1.11). A non-critical
+/// one is ignored. Criticality and OID come from the raw frame (see `Codec`).
+fn refuse_critical(ctrl: &[LdapControl], reads: &[&str]) -> Result<(), LdapResult> {
+    for c in ctrl {
+        let (oid, critical) = match c {
+            LdapControl::Unknown {
+                oid, criticality, ..
+            } => (oid.as_str(), *criticality),
+            LdapControl::ManageDsaIT { criticality } => (MANAGE_DSA_IT_OID, *criticality),
+            LdapControl::PasswordPolicyRequest { criticality } => (PPOLICY_OID, *criticality),
+            _ => continue,
+        };
+        if critical && !ANY_OPERATION_CONTROLS.contains(&oid) && !reads.contains(&oid) {
+            return Err(result(
+                LdapResultCode::UnavailableCriticalExtension,
+                format!("control {oid} not supported"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Read the controls we implement; refuse other critical ones (RFC 4511 §4.1.11).
 fn search_controls(ctrl: &[LdapControl]) -> Result<SearchControls, LdapResult> {
+    refuse_critical(ctrl, SEARCH_CONTROLS)?;
     let mut c = SearchControls {
         as_of: None,
         as_of_raw: None,
@@ -285,16 +317,6 @@ fn search_controls(ctrl: &[LdapControl]) -> Result<SearchControls, LdapResult> {
                     ));
                 }
                 c.paged = Some((size, cookie.clone()));
-            }
-            LdapControl::Unknown {
-                oid,
-                criticality: true,
-                ..
-            } => {
-                return Err(result(
-                    LdapResultCode::UnavailableCriticalExtension,
-                    format!("control {oid} not supported"),
-                ));
             }
             _ => {}
         }
@@ -335,8 +357,10 @@ fn ber_put_len(out: &mut Vec<u8>, len: usize) {
     }
 }
 
-/// The paged-results control OID (RFC 2696) as it is sent: the ASCII text inside an OCTET STRING.
-const PAGED_CONTROL_OID: &[u8] = b"1.2.840.113556.1.4.319";
+/// The paged-results control OID (RFC 2696).
+const PAGED_OID: &str = "1.2.840.113556.1.4.319";
+/// ManageDsaIT (RFC 3296).
+const MANAGE_DSA_IT_OID: &str = "2.16.840.1.113730.3.4.2";
 
 /// A frame the server cannot read exactly as ldap3 would: the request is refused and the
 /// connection closed. Never served with ldap3's unsigned value.
@@ -347,9 +371,11 @@ fn malformed() -> std::io::Error {
     )
 }
 
-/// The connection codec. ldap3_proto reads the paged-results size as zero-padded unsigned bytes,
-/// so 0xFF arrives as 255. Each frame's paged controls are re-read from the bytes as signed
-/// INTEGERs, and the frame is refused unless that reading matches ldap3's control for control.
+/// The connection codec. ldap3_proto reads INTEGERs as zero-padded unsigned bytes, so 0xFF
+/// arrives as 255. The hand reader re-reads each frame's paged-results pageSize, and a
+/// SearchRequest's sizeLimit and timeLimit, as signed INTEGERs. The frame is refused unless its
+/// controls match ldap3's one for one. Controls ldap3 does not keep criticality for are rebuilt
+/// as `Unknown`, so every operation can refuse the critical ones it does not read.
 #[derive(Default)]
 struct Codec(LdapCodec);
 
@@ -363,23 +389,59 @@ impl Decoder for Codec {
         };
         // Split without copying: the frame is decoded from its own bytes.
         let mut frame = buf.split_to(n);
-        let sizes = raw_paged_sizes(&frame).ok_or_else(malformed)?;
+        let raw = raw_frame(&frame).ok_or_else(malformed)?;
         let Some(mut msg) = self.0.decode(&mut frame)?.filter(|_| frame.is_empty()) else {
             return Err(malformed());
         };
-        let paged = msg
-            .ctrl
-            .iter()
-            .filter(|c| matches!(c, LdapControl::SimplePagedResults { .. }))
-            .count();
-        if paged != sizes.len() {
+        if msg.ctrl.len() != raw.controls.len() {
             return Err(malformed());
         }
-        let mut sizes = sizes.into_iter();
-        for c in msg.ctrl.iter_mut() {
-            if let LdapControl::SimplePagedResults { size, .. } = c {
-                *size = sizes.next().ok_or_else(malformed)?;
+        let search = matches!(msg.op, LdapOp::SearchRequest(_));
+        let mut ctrl = Vec::with_capacity(raw.controls.len());
+        for (c, r) in msg.ctrl.drain(..).zip(raw.controls) {
+            // The OID ldap3 decoded must be the one in the frame, in the same place.
+            let decoded = match &c {
+                LdapControl::SimplePagedResults { .. } => Some(PAGED_OID),
+                LdapControl::ManageDsaIT { .. } => Some(MANAGE_DSA_IT_OID),
+                LdapControl::PasswordPolicyRequest { .. } => Some(PPOLICY_OID),
+                LdapControl::Unknown { oid, .. } => Some(oid.as_str()),
+                _ => None,
+            };
+            if decoded.is_some_and(|oid| oid != r.oid) {
+                return Err(malformed());
             }
+            // Criticality and OID are taken from the raw frame.
+            ctrl.push(match c {
+                LdapControl::SimplePagedResults { cookie, .. } if search => {
+                    LdapControl::SimplePagedResults {
+                        size: r.paged_size.ok_or_else(malformed)?,
+                        cookie,
+                    }
+                }
+                LdapControl::ManageDsaIT { .. } => LdapControl::ManageDsaIT {
+                    criticality: r.critical,
+                },
+                LdapControl::PasswordPolicyRequest { .. } => LdapControl::PasswordPolicyRequest {
+                    criticality: r.critical,
+                },
+                LdapControl::Unknown { value, .. } => LdapControl::Unknown {
+                    oid: r.oid,
+                    criticality: r.critical,
+                    value,
+                },
+                _ => LdapControl::Unknown {
+                    oid: r.oid,
+                    criticality: r.critical,
+                    value: None,
+                },
+            });
+        }
+        msg.ctrl = ctrl;
+        if let LdapOp::SearchRequest(s) = &mut msg.op {
+            let (size, time) = raw.limits.ok_or_else(malformed)?;
+            // Out of INTEGER range for the field: refused with the connection closed.
+            s.sizelimit = i32::try_from(size).map_err(|_| malformed())?;
+            s.timelimit = i32::try_from(time).map_err(|_| malformed())?;
         }
         Ok(Some(msg))
     }
@@ -428,8 +490,10 @@ fn frame_len(buf: &[u8]) -> Result<Option<usize>, std::io::Error> {
 fn ber_tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let tag = *b.first()?;
     let (len, n) = ber_len(&b[1..])?;
-    let body = b.get(1 + n..1 + n + len)?;
-    Some((tag, body, b.get(1 + n + len..)?))
+    // A length near usize::MAX must not wrap around into a short, wrong body.
+    let start = 1usize.checked_add(n)?;
+    let end = start.checked_add(len)?;
+    Some((tag, b.get(start..end)?, b.get(end..)?))
 }
 
 /// An INTEGER's contents as two's complement, most significant byte first (X.690 8.3.2).
@@ -442,10 +506,24 @@ fn ber_signed(b: &[u8]) -> Option<i64> {
     Some(i64::from_be_bytes(raw))
 }
 
-/// The pageSize of each paged-results control in the request `frame` (exactly one LDAPMessage),
-/// in order. None if the frame is not read exactly: a short or trailing control, a wrong tag, or
-/// an unreadable size.
-fn raw_paged_sizes(frame: &[u8]) -> Option<Vec<i64>> {
+/// What the hand reader takes from one request frame (exactly one LDAPMessage).
+struct RawFrame {
+    /// Each control, in order.
+    controls: Vec<RawControl>,
+    /// A SearchRequest's sizeLimit and timeLimit, as signed INTEGERs.
+    limits: Option<(i64, i64)>,
+}
+
+struct RawControl {
+    oid: String,
+    critical: bool,
+    /// The pageSize, for the paged-results control only.
+    paged_size: Option<i64>,
+}
+
+/// The request `frame` read exactly. None if it is not read exactly: a short or trailing
+/// element, a wrong tag, a criticality that is not one octet, or an unreadable INTEGER.
+fn raw_frame(frame: &[u8]) -> Option<RawFrame> {
     let (tag, msg, end) = ber_tlv(frame)?;
     if tag != 0x30 || !end.is_empty() {
         return None;
@@ -454,10 +532,18 @@ fn raw_paged_sizes(frame: &[u8]) -> Option<Vec<i64>> {
     if tag != 0x02 {
         return None;
     }
-    let (_, _, rest) = ber_tlv(rest)?; // protocolOp
-    let mut sizes = Vec::new();
+    let (op_tag, op, rest) = ber_tlv(rest)?; // protocolOp
+    let limits = if op_tag == 0x63 {
+        Some(search_limits(op)?)
+    } else {
+        None
+    };
+    let mut out = RawFrame {
+        controls: Vec::new(),
+        limits,
+    };
     if rest.is_empty() {
-        return Some(sizes);
+        return Some(out);
     }
     let (tag, mut controls, end) = ber_tlv(rest)?;
     if tag != 0xa0 || !end.is_empty() {
@@ -473,8 +559,15 @@ fn raw_paged_sizes(frame: &[u8]) -> Option<Vec<i64>> {
         if tag != 0x04 {
             return None;
         }
+        let mut critical = false;
         if fields.first() == Some(&0x01) {
-            fields = ber_tlv(fields)?.2; // criticality
+            // criticality BOOLEAN: one octet, any nonzero value is TRUE (as ldap3 reads it).
+            let (_, flag, next) = ber_tlv(fields)?;
+            if flag.len() != 1 {
+                return None;
+            }
+            critical = flag[0] != 0;
+            fields = next;
         }
         // Optional controlValue OCTET STRING, and nothing after it.
         let value = match fields.first() {
@@ -487,25 +580,48 @@ fn raw_paged_sizes(frame: &[u8]) -> Option<Vec<i64>> {
                 Some(v)
             }
         };
-        if oid != PAGED_CONTROL_OID {
-            continue;
+        let oid = String::from_utf8(oid.to_vec()).ok()?;
+        let mut paged_size = None;
+        if oid == PAGED_OID {
+            // controlValue: SEQUENCE { size INTEGER, cookie OCTET STRING }, nothing extra.
+            let (tag, seq, rest) = ber_tlv(value?)?;
+            if tag != 0x30 || !rest.is_empty() {
+                return None;
+            }
+            let (tag, int, rest) = ber_tlv(seq)?;
+            if tag != 0x02 {
+                return None;
+            }
+            let (tag, _cookie, rest) = ber_tlv(rest)?;
+            if tag != 0x04 || !rest.is_empty() {
+                return None;
+            }
+            paged_size = Some(ber_signed(int)?);
         }
-        // controlValue: SEQUENCE { size INTEGER, cookie OCTET STRING }, nothing extra.
-        let (tag, seq, rest) = ber_tlv(value?)?;
-        if tag != 0x30 || !rest.is_empty() {
-            return None;
-        }
-        let (tag, int, rest) = ber_tlv(seq)?;
-        if tag != 0x02 {
-            return None;
-        }
-        let (tag, _cookie, rest) = ber_tlv(rest)?;
-        if tag != 0x04 || !rest.is_empty() {
-            return None;
-        }
-        sizes.push(ber_signed(int)?);
+        out.controls.push(RawControl {
+            oid,
+            critical,
+            paged_size,
+        });
     }
-    Some(sizes)
+    Some(out)
+}
+
+/// The sizeLimit and timeLimit of a SearchRequest's contents (after baseObject, scope and
+/// derefAliases), as signed INTEGERs.
+fn search_limits(op: &[u8]) -> Option<(i64, i64)> {
+    let (base, _, rest) = ber_tlv(op)?;
+    let (scope, _, rest) = ber_tlv(rest)?;
+    let (deref, _, rest) = ber_tlv(rest)?;
+    if base != 0x04 || scope != 0x0a || deref != 0x0a {
+        return None;
+    }
+    let (tag, size, rest) = ber_tlv(rest)?;
+    let (tag2, time, _) = ber_tlv(rest)?;
+    if tag != 0x02 || tag2 != 0x02 {
+        return None;
+    }
+    Some((ber_signed(size)?, ber_signed(time)?))
 }
 
 type PasswdModify = (Option<String>, Option<String>, Option<String>);
@@ -835,6 +951,11 @@ async fn process(
     req: LdapMsg,
 ) -> (&'static str, Vec<LdapMsg>, After) {
     let id = req.msgid;
+    // A bind that fails at any step (throttled, refused, TLS required) leaves the connection
+    // anonymous. A successful bind sets the identity below.
+    if matches!(req.op, LdapOp::BindRequest(_)) {
+        *who = Principal::Anonymous;
+    }
     if !matches!(req.op, LdapOp::UnbindRequest | LdapOp::AbandonRequest(_))
         && let Err(e) = dir.throttle(&c)
     {
@@ -843,6 +964,16 @@ async fn process(
             error_for(&req.op, id, error_result(&e)),
             After::Continue,
         );
+    }
+    // Abandon and unbind have no response; unbind must still close the connection.
+    if !matches!(req.op, LdapOp::UnbindRequest | LdapOp::AbandonRequest(_)) {
+        let reads = match req.op {
+            LdapOp::SearchRequest(_) => SEARCH_CONTROLS,
+            _ => &[],
+        };
+        if let Err(res) = refuse_critical(&req.ctrl, reads) {
+            return ("refused", error_for(&req.op, id, res), After::Continue);
+        }
     }
     let d = dir.clone();
     match req.op {
@@ -965,6 +1096,20 @@ async fn process(
                     );
                 }
             };
+            // RFC 4511 §4.5.1.2 and §4.5.1.3: both limits are INTEGER (0 .. maxInt).
+            if s.sizelimit < 0 || s.timelimit < 0 {
+                return (
+                    "search",
+                    vec![msg(
+                        id,
+                        LdapOp::SearchResultDone(result(
+                            LdapResultCode::ProtocolError,
+                            "sizeLimit and timeLimit must not be negative",
+                        )),
+                    )],
+                    After::Continue,
+                );
+            }
             let scope = match s.scope {
                 LdapSearchScope::Base => Scope::Base,
                 LdapSearchScope::OneLevel => Scope::One,
@@ -2817,7 +2962,7 @@ mod ppolicy_tests {
 
     /// A paged control element, optionally with criticality TRUE.
     fn paged_control(value: &[u8], critical: bool) -> Vec<u8> {
-        let mut fields = tlv(0x04, PAGED_CONTROL_OID);
+        let mut fields = tlv(0x04, PAGED_OID.as_bytes());
         if critical {
             fields.extend(tlv(0x01, &[0xff]));
         }
@@ -2827,11 +2972,16 @@ mod ppolicy_tests {
 
     /// msgid, SearchRequest over the whole subtree, and the [0] controls (none if `ctrl` is empty).
     fn search_body(ctrl: &[u8]) -> Vec<u8> {
+        search_body_limits(ctrl, &[0], &[0])
+    }
+
+    /// `search_body` with the sizeLimit and timeLimit contents given as raw bytes.
+    fn search_body_limits(ctrl: &[u8], size: &[u8], time: &[u8]) -> Vec<u8> {
         let mut search = tlv(0x04, SUFFIX.as_bytes());
         search.extend(tlv(0x0a, &[2])); // scope: wholeSubtree
         search.extend(tlv(0x0a, &[0])); // derefAliases: never
-        search.extend(tlv(0x02, &[0])); // sizeLimit
-        search.extend(tlv(0x02, &[0])); // timeLimit
+        search.extend(tlv(0x02, size)); // sizeLimit
+        search.extend(tlv(0x02, time)); // timeLimit
         search.extend(tlv(0x01, &[0])); // typesOnly
         search.extend(tlv(0x87, b"objectClass")); // filter: present
         search.extend(tlv(0x30, &[])); // attributes
@@ -2896,18 +3046,13 @@ mod ppolicy_tests {
     /// Controls the codec cannot read exactly are refused: never served with a wrong size.
     #[tokio::test]
     async fn paged_controls_that_cannot_be_read_are_refused() {
-        let refused =
-            |r: Option<LdapResultCode>| matches!(r, None | Some(LdapResultCode::ProtocolError));
         // a) two paged controls, the first with an empty INTEGER, the last FF.
         let two = [
             paged_control(&paged_value(&[]), false),
             paged_control(&paged_value(&[0xff]), false),
         ]
         .concat();
-        assert!(
-            refused(serve(&search_frame(&two)).await),
-            "empty INTEGER then FF"
-        );
+        assert!(decodes_not(&search_frame(&two)), "empty INTEGER then FF");
         // b) long-form outer length (30 85 00 00 00 00 LL) around a -1 page size: a valid frame.
         let body = search_body(&paged_control(&paged_value(&[0xff]), false));
         let mut long = vec![0x30, 0x85, 0, 0, 0, 0, body.len() as u8];
@@ -2922,16 +3067,13 @@ mod ppolicy_tests {
         nine.extend(&body);
         assert!(decodes_not(&nine), "9-byte long-form length");
         // A paged control with an extra trailing element does not decode.
-        let mut extra = tlv(0x04, PAGED_CONTROL_OID);
+        let mut extra = tlv(0x04, PAGED_OID.as_bytes());
         extra.extend(tlv(0x04, &paged_value(&[0x02])));
         extra.extend(tlv(0x04, b"extra"));
         let extra = search_frame(&tlv(0x30, &extra));
         assert!(decodes_not(&extra), "extra element after the controlValue");
         // ldap3 also refuses that frame, so check the hand reader on its own.
-        assert!(
-            raw_paged_sizes(&extra).is_none(),
-            "hand reader: extra element"
-        );
+        assert!(raw_frame(&extra).is_none(), "hand reader: extra element");
         // c) a truncated child after a valid -1 control inside the [0] wrapper.
         let trunc = [
             paged_control(&paged_value(&[0xff]), false),
@@ -2939,14 +3081,11 @@ mod ppolicy_tests {
         ]
         .concat();
         assert!(
-            refused(serve(&search_frame(&trunc)).await),
+            decodes_not(&search_frame(&trunc)),
             "truncated trailing control"
         );
         // Indefinite length (0x80) is refused too.
-        assert!(
-            refused(serve(&[0x30, 0x80, 0, 0]).await),
-            "indefinite length"
-        );
+        assert!(decodes_not(&[0x30, 0x80, 0, 0]), "indefinite length");
     }
 
     #[tokio::test]
@@ -2976,6 +3115,291 @@ mod ppolicy_tests {
         );
     }
 
+    /// A control element: OID, criticality TRUE when `critical`, and the controlValue if any.
+    fn control_el(oid: &str, critical: bool, value: Option<&[u8]>) -> Vec<u8> {
+        let mut fields = tlv(0x04, oid.as_bytes());
+        if critical {
+            fields.extend(tlv(0x01, &[0xff]));
+        }
+        if let Some(v) = value {
+            fields.extend(tlv(0x04, v));
+        }
+        tlv(0x30, &fields)
+    }
+
+    /// An AD DirSync controlValue: SEQUENCE { flags, maxBytes, cookie }.
+    fn dirsync_value() -> Vec<u8> {
+        tlv(
+            0x30,
+            &[tlv(0x02, &[0]), tlv(0x02, &[0x10, 0]), tlv(0x04, &[])].concat(),
+        )
+    }
+
+    const DIRSYNC_OID: &str = "1.2.840.113556.1.4.841";
+    const SHOW_DELETED_OID: &str = "1.2.840.113556.1.4.417";
+
+    /// A ModifyRequest for a DN that does not exist, with the given [0] controls.
+    fn modify_frame(ctrl: &[u8]) -> Vec<u8> {
+        let inner = [
+            tlv(0x04, format!("uid=nobody,{SUFFIX}").as_bytes()),
+            tlv(0x30, &[]),
+        ]
+        .concat();
+        let mut body = tlv(0x02, &[9]);
+        body.extend(tlv(0x66, &inner));
+        if !ctrl.is_empty() {
+            body.extend(tlv(0xa0, ctrl));
+        }
+        tlv(0x30, &body)
+    }
+
+    /// `process` on `wire`, decoded by the codec as a client sends it, as the admin.
+    async fn run(wire: &[u8]) -> (&'static str, Vec<LdapMsg>, After) {
+        let req = Codec::default()
+            .decode(&mut BytesMut::from(wire))
+            .ok()
+            .flatten()
+            .expect("the codec reads the frame");
+        let mut a = Principal::Admin(ADMIN.into());
+        process(
+            &directory(),
+            &mut a,
+            Client::default(),
+            Transport::Plain,
+            &Options::default(),
+            None,
+            req,
+        )
+        .await
+    }
+
+    /// The messages `process` answers `wire` with.
+    async fn reply(wire: &[u8]) -> Vec<LdapMsg> {
+        run(wire).await.1
+    }
+
+    /// A request frame: msgid 9, the protocolOp `op`, and the [0] controls if any.
+    fn op_frame(op: &[u8], ctrl: &[u8]) -> Vec<u8> {
+        let mut body = tlv(0x02, &[9]);
+        body.extend(op);
+        if !ctrl.is_empty() {
+            body.extend(tlv(0xa0, ctrl));
+        }
+        tlv(0x30, &body)
+    }
+
+    fn add_op() -> Vec<u8> {
+        let dn = format!("uid=nobody,{SUFFIX}");
+        tlv(0x68, &[tlv(0x04, dn.as_bytes()), tlv(0x30, &[])].concat())
+    }
+
+    fn delete_op() -> Vec<u8> {
+        tlv(0x4a, format!("uid=nobody,{SUFFIX}").as_bytes())
+    }
+
+    fn moddn_op() -> Vec<u8> {
+        let dn = format!("uid=nobody,{SUFFIX}");
+        let body = [
+            tlv(0x04, dn.as_bytes()),
+            tlv(0x04, b"uid=other"),
+            tlv(0x01, &[0xff]),
+        ]
+        .concat();
+        tlv(0x6c, &body)
+    }
+
+    fn compare_op() -> Vec<u8> {
+        let dn = format!("uid=nobody,{SUFFIX}");
+        let ava = [tlv(0x04, b"uid"), tlv(0x04, b"nobody")].concat();
+        tlv(0x6e, &[tlv(0x04, dn.as_bytes()), tlv(0x30, &ava)].concat())
+    }
+
+    /// WhoAmI, an extended operation.
+    fn extended_op() -> Vec<u8> {
+        tlv(0x77, &tlv(0x80, b"1.3.6.1.4.1.4203.1.11.3"))
+    }
+
+    /// A SearchRequest body with the given tags and sizeLimit/timeLimit contents, and no controls.
+    fn search_wire(
+        base: u8,
+        scope: u8,
+        deref: u8,
+        size_tag: u8,
+        size: &[u8],
+        time: &[u8],
+    ) -> Vec<u8> {
+        let mut s = tlv(base, SUFFIX.as_bytes());
+        s.extend(tlv(scope, &[2]));
+        s.extend(tlv(deref, &[0]));
+        s.extend(tlv(size_tag, size));
+        s.extend(tlv(0x02, time));
+        s.extend(tlv(0x01, &[0])); // typesOnly
+        s.extend(tlv(0x87, b"objectClass")); // filter: present
+        s.extend(tlv(0x30, &[])); // attributes
+        let mut body = tlv(0x02, &[9]);
+        body.extend(tlv(0x63, &s));
+        tlv(0x30, &body)
+    }
+
+    /// A simple bind as `dn` with `pw`, carrying `ctrl`.
+    fn bind_msg(ctrl: Vec<LdapControl>, pw: &str) -> LdapMsg {
+        LdapMsg {
+            msgid: 3,
+            op: LdapOp::BindRequest(LdapBindRequest {
+                version: 3,
+                dn: format!("uid=nobody,{SUFFIX}"),
+                cred: LdapBindCred::Simple(pw.into()),
+            }),
+            ctrl,
+        }
+    }
+
+    fn code_of(m: &LdapMsg) -> &LdapResultCode {
+        match &m.op {
+            LdapOp::SearchResultDone(r)
+            | LdapOp::ModifyResponse(r)
+            | LdapOp::AddResponse(r)
+            | LdapOp::DelResponse(r)
+            | LdapOp::ModifyDNResponse(r)
+            | LdapOp::CompareResult(r) => &r.code,
+            LdapOp::BindResponse(r) => &r.res.code,
+            LdapOp::ExtendedResponse(r) => &r.res.code,
+            _ => panic!("expected a result message"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_critical_control_a_search_does_not_read_is_refused() {
+        let refused = Some(LdapResultCode::UnavailableCriticalExtension);
+        // Critical DirSync: known to ldap3, not implemented here.
+        let dirsync = control_el(DIRSYNC_OID, true, Some(&dirsync_value()));
+        assert_eq!(serve(&search_frame(&dirsync)).await, refused);
+        // Critical ShowDeleted: not read by search.
+        let show = control_el(SHOW_DELETED_OID, true, None);
+        assert_eq!(serve(&search_frame(&show)).await, refused);
+        // Critical password policy request: accepted on every operation, so served.
+        let ppolicy = control_el(PPOLICY_OID, true, None);
+        assert_eq!(
+            serve(&search_frame(&ppolicy)).await,
+            Some(LdapResultCode::Success)
+        );
+        // The same controls non-critical are ignored, and the search is served.
+        let ok = [
+            control_el(DIRSYNC_OID, false, Some(&dirsync_value())),
+            control_el(SHOW_DELETED_OID, false, None),
+            control_el(PPOLICY_OID, false, None),
+        ]
+        .concat();
+        assert_eq!(
+            serve(&search_frame(&ok)).await,
+            Some(LdapResultCode::Success)
+        );
+        // A critical ManageDsaIT is read by search, so it is served.
+        let manage = control_el(MANAGE_DSA_IT_OID, true, None);
+        assert_eq!(
+            serve(&search_frame(&manage)).await,
+            Some(LdapResultCode::Success)
+        );
+        // Criticality that is not one octet is not read: the frame is refused.
+        let mut bad = tlv(0x04, SHOW_DELETED_OID.as_bytes());
+        bad.extend(tlv(0x01, &[0xff, 0xff]));
+        assert!(decodes_not(&search_frame(&tlv(0x30, &bad))));
+    }
+
+    #[tokio::test]
+    async fn a_critical_control_a_modify_does_not_read_is_refused() {
+        // Baseline: the same modify with no control.
+        let baseline = code_of(&reply(&modify_frame(&[])).await[0]).clone();
+        assert_ne!(baseline, LdapResultCode::UnavailableCriticalExtension);
+        let paged = control_el(PAGED_OID, true, Some(&paged_value(&[2])));
+        let as_of = control_el(AS_OF_CONTROL_OID, true, Some(b"7"));
+        let show = control_el(SHOW_DELETED_OID, true, None);
+        for ctrl in [paged, as_of, show] {
+            let got = reply(&modify_frame(&ctrl)).await;
+            assert_eq!(
+                code_of(&got[0]),
+                &LdapResultCode::UnavailableCriticalExtension
+            );
+        }
+        // Non-critical: ignored, same answer as the baseline.
+        let ignored = control_el(SHOW_DELETED_OID, false, None);
+        assert_eq!(code_of(&reply(&modify_frame(&ignored)).await[0]), &baseline);
+    }
+
+    #[tokio::test]
+    async fn a_critical_control_a_bind_does_not_read_is_refused() {
+        let bind = |ctrl: Vec<LdapControl>| LdapMsg {
+            msgid: 3,
+            op: LdapOp::BindRequest(LdapBindRequest {
+                version: 3,
+                dn: String::new(),
+                cred: LdapBindCred::Simple(String::new()),
+            }),
+            ctrl,
+        };
+        let run = |req: LdapMsg| async move {
+            let mut who = Principal::Anonymous;
+            process(
+                &directory(),
+                &mut who,
+                Client::default(),
+                Transport::Plain,
+                &Options::default(),
+                None,
+                req,
+            )
+            .await
+            .1
+        };
+        let baseline = run(bind(vec![])).await;
+        let unknown = LdapControl::Unknown {
+            oid: "1.2.3.4".into(),
+            criticality: true,
+            value: None,
+        };
+        let refused = run(bind(vec![unknown])).await;
+        assert_eq!(
+            code_of(&refused[0]),
+            &LdapResultCode::UnavailableCriticalExtension
+        );
+        let ignored = run(bind(vec![LdapControl::Unknown {
+            oid: "1.2.3.4".into(),
+            criticality: false,
+            value: None,
+        }]))
+        .await;
+        assert_eq!(code_of(&ignored[0]), code_of(&baseline[0]));
+    }
+
+    #[tokio::test]
+    async fn negative_search_limits_are_protocol_errors_read_signed() {
+        for (size, time, want) in [
+            (&[0xff][..], &[0][..], LdapResultCode::ProtocolError), // sizeLimit -1
+            (&[0][..], &[0xff][..], LdapResultCode::ProtocolError), // timeLimit -1
+            (&[0, 0xff][..], &[0][..], LdapResultCode::Success),    // sizeLimit 255
+            (&[0][..], &[0, 0xff][..], LdapResultCode::Success),    // timeLimit 255
+        ] {
+            let wire = tlv(0x30, &search_body_limits(&[], size, time));
+            assert_eq!(
+                serve(&wire).await,
+                Some(want),
+                "limits {size:02x?} {time:02x?}"
+            );
+        }
+        // The hand reader gives the signed values, which the codec copies onto the request.
+        let wire = tlv(0x30, &search_body_limits(&[], &[0xff], &[0xfe]));
+        assert_eq!(raw_frame(&wire).unwrap().limits, Some((-1, -2)));
+        let req = Codec::default()
+            .decode(&mut BytesMut::from(&wire[..]))
+            .ok()
+            .flatten()
+            .unwrap();
+        let LdapOp::SearchRequest(s) = req.op else {
+            panic!("a search");
+        };
+        assert_eq!((s.sizelimit, s.timelimit), (-1, -2));
+    }
+
     #[tokio::test]
     async fn two_frames_in_one_buffer_decode_in_order() {
         let mut buf = BytesMut::new();
@@ -2990,6 +3414,159 @@ mod ppolicy_tests {
         let second = codec.decode(&mut buf).unwrap().unwrap();
         assert!(second.ctrl.is_empty());
         assert!(codec.decode(&mut buf).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn critical_manage_dsa_it_and_password_policy_are_no_ops_on_modify() {
+        let baseline = code_of(&reply(&modify_frame(&[])).await[0]).clone();
+        for ctrl in [
+            control_el(MANAGE_DSA_IT_OID, true, None),
+            control_el(PPOLICY_OID, true, None),
+        ] {
+            assert_eq!(code_of(&reply(&modify_frame(&ctrl)).await[0]), &baseline);
+        }
+    }
+
+    #[tokio::test]
+    async fn critical_dirsync_is_refused_on_every_other_operation() {
+        let dirsync = control_el(DIRSYNC_OID, true, Some(&dirsync_value()));
+        for op in [
+            add_op(),
+            delete_op(),
+            moddn_op(),
+            compare_op(),
+            extended_op(),
+        ] {
+            let got = reply(&op_frame(&op, &dirsync)).await;
+            assert_eq!(
+                code_of(&got[0]),
+                &LdapResultCode::UnavailableCriticalExtension
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn abandon_and_unbind_with_a_critical_control_keep_their_behaviour() {
+        let dirsync = control_el(DIRSYNC_OID, true, Some(&dirsync_value()));
+        // Abandon has no response; it is not refused and the connection stays open.
+        let (_, out, after) = run(&op_frame(&tlv(0x50, &[9]), &dirsync)).await;
+        assert!(out.is_empty());
+        assert!(matches!(after, After::Continue));
+        // Unbind has no response and still closes the connection.
+        let (_, out, after) = run(&op_frame(&tlv(0x42, &[]), &dirsync)).await;
+        assert!(out.is_empty());
+        assert!(matches!(after, After::Close));
+    }
+
+    #[tokio::test]
+    async fn a_failed_bind_leaves_the_connection_anonymous() {
+        // Refused: a critical control the bind does not read.
+        let mut who = Principal::User(format!("uid=nobody,{SUFFIX}"));
+        let unknown = LdapControl::Unknown {
+            oid: "1.2.3.4".into(),
+            criticality: true,
+            value: None,
+        };
+        process(
+            &directory(),
+            &mut who,
+            Client::default(),
+            Transport::Plain,
+            &Options::default(),
+            None,
+            bind_msg(vec![unknown], "pw"),
+        )
+        .await;
+        assert!(matches!(who, Principal::Anonymous));
+        // Refused: a password without TLS when TLS is required.
+        let mut who = Principal::User(format!("uid=nobody,{SUFFIX}"));
+        let opts = Options {
+            require_tls_for_bind: true,
+            ..Options::default()
+        };
+        process(
+            &directory(),
+            &mut who,
+            Client::default(),
+            Transport::Plain,
+            &opts,
+            None,
+            bind_msg(vec![], "pw"),
+        )
+        .await;
+        assert!(matches!(who, Principal::Anonymous));
+    }
+
+    #[tokio::test]
+    async fn a_successful_bind_ends_as_the_new_principal() {
+        // The bind arm resets the connection to anonymous first; a good bind must still land.
+        let mut who = Principal::User(format!("uid=nobody,{SUFFIX}"));
+        let mut req = bind_msg(vec![], ADMIN_PW);
+        if let LdapOp::BindRequest(b) = &mut req.op {
+            b.dn = ADMIN.into();
+        }
+        let out = process(
+            &directory(),
+            &mut who,
+            Client::default(),
+            Transport::Plain,
+            &Options::default(),
+            None,
+            req,
+        )
+        .await
+        .1;
+        assert_eq!(code_of(&out[0]), &LdapResultCode::Success);
+        assert!(
+            !matches!(who, Principal::Anonymous | Principal::User(_)),
+            "{who:?}"
+        );
+    }
+
+    #[test]
+    fn a_length_that_overflows_is_refused() {
+        // Long-form length 2^64-1: the body end would wrap if it were added unchecked.
+        let wire = [
+            0x30, 0x0d, 0x02, 0x01, 0x01, 0x42, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff,
+        ];
+        assert!(raw_frame(&wire).is_none());
+        assert!(decodes_not(&wire));
+    }
+
+    #[test]
+    fn unreadable_search_limits_are_refused() {
+        let frame = |base, scope, deref, size_tag, size: &[u8]| {
+            search_wire(base, scope, deref, size_tag, size, &[0])
+        };
+        // Each of these is not read exactly: the hand reader refuses it, and so does the codec.
+        for (name, wire) in [
+            ("empty sizeLimit", frame(0x04, 0x0a, 0x0a, 0x02, &[])),
+            ("9-byte sizeLimit", frame(0x04, 0x0a, 0x0a, 0x02, &[0; 9])),
+            (
+                "sizeLimit with a wrong tag",
+                frame(0x04, 0x0a, 0x0a, 0x0a, &[0]),
+            ),
+            (
+                "baseObject with a wrong tag",
+                frame(0x0a, 0x0a, 0x0a, 0x02, &[0]),
+            ),
+            (
+                "scope with a wrong tag",
+                frame(0x04, 0x02, 0x0a, 0x02, &[0]),
+            ),
+            (
+                "derefAliases with a wrong tag",
+                frame(0x04, 0x0a, 0x02, 0x02, &[0]),
+            ),
+        ] {
+            assert!(raw_frame(&wire).is_none(), "hand reader: {name}");
+            assert!(decodes_not(&wire), "codec: {name}");
+        }
+        // Outside the 32-bit range: read exactly as signed (2^31), then the codec refuses it.
+        let big = frame(0x04, 0x0a, 0x0a, 0x02, &[0x00, 0x80, 0, 0, 0]);
+        assert_eq!(raw_frame(&big).unwrap().limits, Some((1i64 << 31, 0)));
+        assert!(decodes_not(&big), "outside 32-bit range");
     }
 
     #[tokio::test]
