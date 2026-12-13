@@ -3497,6 +3497,32 @@ mod ppolicy_tests {
         assert!(matches!(who, Principal::Anonymous));
     }
 
+    #[tokio::test]
+    async fn a_successful_bind_ends_as_the_new_principal() {
+        // The bind arm resets the connection to anonymous first; a good bind must still land.
+        let mut who = Principal::User(format!("uid=nobody,{SUFFIX}"));
+        let mut req = bind_msg(vec![], ADMIN_PW);
+        if let LdapOp::BindRequest(b) = &mut req.op {
+            b.dn = ADMIN.into();
+        }
+        let out = process(
+            &directory(),
+            &mut who,
+            Client::default(),
+            Transport::Plain,
+            &Options::default(),
+            None,
+            req,
+        )
+        .await
+        .1;
+        assert_eq!(code_of(&out[0]), &LdapResultCode::Success);
+        assert!(
+            !matches!(who, Principal::Anonymous | Principal::User(_)),
+            "{who:?}"
+        );
+    }
+
     #[test]
     fn a_length_that_overflows_is_refused() {
         // Long-form length 2^64-1: the body end would wrap if it were added unchecked.
