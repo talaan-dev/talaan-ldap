@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A critical request control that the operation does not read is refused with unavailableCriticalExtension (12), on every operation: bind, search, add, modify, delete, modDN, compare and extended. Non-critical controls are still ignored.
+- A search's sizeLimit or timeLimit that is negative is a protocolError (2). Both are read as signed INTEGERs.
+
 ## [0.6.1] - 2026-12-12
 
 ### Fixed
